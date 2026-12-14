@@ -144,6 +144,38 @@ enum WorkflowParameterValue: Codable, Equatable {
     }
 }
 
+/// 人机协作状态：与 WorkflowNodeRunState 的执行状态分离，只表达“计划推进
+/// 到哪一步”，由 Agent 工具或用户标注，不参与调度。
+enum WorkflowNodeCollaborationStatus: String, Codable, CaseIterable, Identifiable {
+    case planned
+    case inProgress
+    case done
+    case blocked
+    case needsHuman
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .planned: "待办"
+        case .inProgress: "进行中"
+        case .done: "已完成"
+        case .blocked: "受阻"
+        case .needsHuman: "待人工"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .planned: "circle.dashed"
+        case .inProgress: "arrow.triangle.2.circlepath"
+        case .done: "checkmark.circle"
+        case .blocked: "exclamationmark.octagon"
+        case .needsHuman: "person.crop.circle.badge.exclamationmark"
+        }
+    }
+}
+
 struct WorkflowNode: Identifiable, Codable, Equatable {
     var id: UUID
     var kind: String
@@ -157,6 +189,8 @@ struct WorkflowNode: Identifiable, Codable, Equatable {
     var outputs: [WorkflowPort]
     /// 对应高层 Mission 阶段；执行节点 ID 与阶段 ID 分离。
     var missionTaskID: UUID?
+    /// Agent 写入的协作状态；为空表示未标注，旧存档解码时为 nil。
+    var collaborationStatus: WorkflowNodeCollaborationStatus?
 
     init(
         id: UUID = UUID(),
@@ -169,7 +203,8 @@ struct WorkflowNode: Identifiable, Codable, Equatable {
         parameters: [String: WorkflowParameterValue] = [:],
         inputs: [WorkflowPort] = [],
         outputs: [WorkflowPort] = [],
-        missionTaskID: UUID? = nil
+        missionTaskID: UUID? = nil,
+        collaborationStatus: WorkflowNodeCollaborationStatus? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -182,6 +217,7 @@ struct WorkflowNode: Identifiable, Codable, Equatable {
         self.inputs = inputs
         self.outputs = outputs
         self.missionTaskID = missionTaskID
+        self.collaborationStatus = collaborationStatus
     }
 
     init(from decoder: Decoder) throws {
@@ -197,6 +233,7 @@ struct WorkflowNode: Identifiable, Codable, Equatable {
         inputs = try c.decodeIfPresent([WorkflowPort].self, forKey: .inputs) ?? []
         outputs = try c.decodeIfPresent([WorkflowPort].self, forKey: .outputs) ?? []
         missionTaskID = try c.decodeIfPresent(UUID.self, forKey: .missionTaskID)
+        collaborationStatus = try c.decodeIfPresent(WorkflowNodeCollaborationStatus.self, forKey: .collaborationStatus)
     }
 }
 

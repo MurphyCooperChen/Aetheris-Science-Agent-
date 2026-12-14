@@ -61,7 +61,7 @@ final class ResearchToolRegistry {
                 description: "检索 Crossref 公开文献元数据。查询发送到外部服务前必须由用户批准；不会自动下载 PDF 或写入文献库。",
                 parametersJSON: #"{"type":"object","properties":{"query":{"type":"string","maxLength":500},"max_results":{"type":"integer","minimum":1,"maximum":20}},"required":["query"],"additionalProperties":false}"#
             ),
-        ] + ResearchToolRegistry.workspaceToolDefinitions + [
+        ] + ResearchToolRegistry.workspaceToolDefinitions + ResearchToolRegistry.canvasToolDefinitions + [
             ModelToolDefinition(
                 name: "propose_research_note",
                 description: "提出一份新建研究笔记或报告的草稿。此工具不会直接写入；必须等待用户审批。content 使用 Markdown，引用使用 [citation:论文UUID:页码或位置]。",
@@ -115,6 +115,21 @@ final class ResearchToolRegistry {
                 throw ResearchToolError.invalidArguments("计划 JSON 无效、超过 8 步、依赖缺失或存在环路")
             }
             return ResearchToolResult(content: "计划已更新为 \(plan.steps.count) 步，等待执行或用户编辑。计划本身不替代危险工具审批。", updatedPlan: plan)
+        case "read_canvas":
+            guard let canvas = context.canvasBridge else {
+                throw ResearchToolError.notAuthorized("当前没有打开的画布；画布工具只在应用内画布会话中可用")
+            }
+            return ResearchToolResult(content: try canvas.readCanvas(arguments: arguments))
+        case "write_canvas_plan":
+            guard let canvas = context.canvasBridge else {
+                throw ResearchToolError.notAuthorized("当前没有打开的画布；画布工具只在应用内画布会话中可用")
+            }
+            return ResearchToolResult(content: try canvas.writePlan(argumentsJSON: argumentsJSON))
+        case "update_canvas_node_status":
+            guard let canvas = context.canvasBridge else {
+                throw ResearchToolError.notAuthorized("当前没有打开的画布；画布工具只在应用内画布会话中可用")
+            }
+            return ResearchToolResult(content: try canvas.updateNodeStatus(arguments: arguments))
         case "exec_command":
             let command: [String]
             if let argv = arguments["command"] as? [String] {
@@ -418,6 +433,26 @@ final class ResearchToolRegistry {
             )
         ]
     }
+
+    static var canvasToolDefinitions: [ModelToolDefinition] {
+        [
+            ModelToolDefinition(
+                name: "read_canvas",
+                description: "读取当前画布：节点、连线、annotation、选中节点和最近运行状态。annotation 是用户写下的人工思路，应优先参考。只读，不修改画布。",
+                parametersJSON: #"{"type":"object","properties":{"include":{"type":"array","items":{"type":"string","enum":["nodes","edges","annotations","selection","run"]},"description":"要读取的部分；省略时全部返回"},"node_id":{"type":"string","description":"可选，聚焦读取单个节点 ID"}},"additionalProperties":false}"#
+            ),
+            ModelToolDefinition(
+                name: "write_canvas_plan",
+                description: "把计划写成画布上的 Agent 分析节点与依赖边，便于用户查看和继续编辑。只追加节点和连线，不删除现有内容；不替代危险工具审批。",
+                parametersJSON: #"{"type":"object","properties":{"goal":{"type":"string","description":"计划目标"},"steps":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"id":{"type":"string","description":"步骤 clientID，用于表达依赖"},"title":{"type":"string"},"instruction":{"type":"string","description":"该节点执行时的任务说明"},"dependsOn":{"type":"array","items":{"type":"string"}}},"required":["id","title"]}}},"required":["steps"],"additionalProperties":false}"#
+            ),
+            ModelToolDefinition(
+                name: "update_canvas_node_status",
+                description: "更新画布节点的协作状态（待办/进行中/已完成/受阻/待人工），让用户看到 Agent 的推进情况。只改协作标注，不改变 Workflow 执行状态。",
+                parametersJSON: #"{"type":"object","properties":{"node_ids":{"type":"array","items":{"type":"string"},"description":"画布节点 UUID 列表"},"status":{"type":"string","enum":["planned","inProgress","done","blocked","needsHuman"]},"note":{"type":"string","description":"可选说明，仅作为工具结果返回"}},"required":["node_ids","status"],"additionalProperties":false}"#
+            )
+        ]
+    }
 }
 
 struct AgentContext {
@@ -430,6 +465,10 @@ struct AgentContext {
     /// 工作区级 PROJECT_MEMORY.md；新会话和上下文压缩后用于接力。
     var projectMemoryContext: String?
     var reasoningEffort: ReasoningEffort?
+    /// 当前画布的实时读写通道；为空时画布工具会明确拒绝。
+    var canvasBridge: AgentCanvasBridge?
+    /// 发送本轮消息时的画布快照，用于注入 annotation 与画布摘要。
+    var canvasSnapshot: AgentCanvasSnapshot?
     /// Set by Runtime for each tool call so write proposals cannot be mixed
     /// with another call in the same conversation.
     var toolCallID: String = ""

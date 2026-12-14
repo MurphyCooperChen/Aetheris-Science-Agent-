@@ -59,6 +59,7 @@ struct CodexWorkspaceView: View {
     @State var latestMissionContextPacket: AgentContextPacket?
     @State var pendingSelectionAnchor: SelectionAnchor?
     @State var activeWorkflow: ResearchWorkflow?
+    @State var canvasAgentBridge = AgentCanvasBridge()
     @State var didApplyLaunchMode = false
     @State var showingWorkflowTemplates = false
     @State var workflowPendingDeletion: ResearchWorkflow?
@@ -1021,6 +1022,17 @@ struct CodexWorkspaceView: View {
             workflowStore.markInterruptedRuns()
             workflowExecution = WorkflowExecutionViewModel(workflowStore: workflowStore, workspaceStore: store, agentStore: agentStore)
         }
+        canvasAgentBridge.attach(
+            store: workflowStore,
+            workflowID: activeWorkflow?.id ?? workflowStore.selectedWorkflow?.id,
+            execution: workflowExecution
+        )
+        canvasAgentBridge.onWorkflowChanged = { updated in
+            if activeWorkflow?.id == updated.id {
+                activeWorkflow = updated
+            }
+        }
+        canvasAgentBridge.update(execution: workflowExecution)
         if selectedProjectID == nil {
             selectedProjectID = conversation?.projectID ?? store.projects.first?.id
         }

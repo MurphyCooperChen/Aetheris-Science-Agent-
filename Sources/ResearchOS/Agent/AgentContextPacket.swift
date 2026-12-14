@@ -168,6 +168,29 @@ enum AgentContextBuilder {
             ))
         }
 
+        if let canvas = context.canvasSnapshot ?? context.canvasBridge?.snapshot() {
+            blocks.append(AgentContextBlock(
+                id: "canvas.state",
+                title: "当前画布",
+                kind: "canvas-state",
+                content: canvas.digest(),
+                access: .injected,
+                source: AgentContextSource(projectID: canvas.projectID, workflowID: canvas.workflowID)
+            ))
+            for (index, annotation) in canvas.annotations.enumerated() {
+                let text = annotation.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                blocks.append(AgentContextBlock(
+                    id: "canvas.annotation.\(annotation.id.uuidString)",
+                    title: "画布注释 \(index + 1) · 人类注入的思路",
+                    kind: "canvas-annotation",
+                    content: text,
+                    access: .injected,
+                    source: AgentContextSource(workflowID: canvas.workflowID, locator: "annotation:\(annotation.id.uuidString)")
+                ))
+            }
+        }
+
         let user = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let fixedCharacters = blocks.reduce(0) { $0 + $1.content.count } + user.count
         let wrappingReserve = 1_200
@@ -274,6 +297,7 @@ enum AgentContextBuilder {
         8. 不执行任意 Shell/Python 代码、不安装依赖，也不修改项目原始资料；文献检索只返回题录，不会自动下载 PDF。
         9. 可使用 browser_navigate / browser_snapshot / browser_click / browser_type / browser_scroll / browser_extract_references 操作当前研究任务浏览器。元素编号只来自最新快照；导航或提交后必须重新快照，不得凭旧编号操作。
         10. 知网等网站的登录、验证码、人机验证和付费墙必须交给用户手动完成；不得向密码框输入、不得绕过限制，不得声称已下载无权访问的全文。浏览器检索到的题录与结论同样需要真实来源和核验状态。
+        11. 画布可用 read_canvas 读取节点、连线、annotation、选中节点与运行状态；用户写在画布上的 annotation 是人工注入的思路，优先级高于模型自行假设。需要把计划交给用户查看时，用 write_canvas_plan 写成节点与边；推进步骤时用 update_canvas_node_status 标注状态。画布工具只修改协作标注，不替代危险操作审批。
 
         当前项目：\(project?.name ?? "未选择")（ID：\(project?.id.uuidString ?? "无")）
         工作区共有 \(paperCount) 篇论文、\(datasetCount) 个数据集；“可访问”不等于已注入或已阅读。
