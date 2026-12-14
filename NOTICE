@@ -1,0 +1,33 @@
+Aetheris
+Copyright 2026 Aetheris Project
+
+This product includes software developed by the Aetheris Project
+(https://github.com/MurphyCooperChen/Aetheris-Science-Agent-).
+
+Source code: https://github.com/MurphyCooperChen/Aetheris-Science-Agent-
+License: Apache License, Version 2.0 (see LICENSE)
+
+Third-party components
+======================
+
+The Aetheris source repository does not vendor or depend on any third-party
+source code packages at the time of this notice:
+
+* macOS client (Sources/ResearchOS): no Swift Package Manager dependencies.
+  It uses only Apple system frameworks, including SwiftUI, AppKit, Foundation,
+  PDFKit, Charts, WebKit, QuickLookUI, Security, CryptoKit, Carbon and
+  UniformTypeIdentifiers.
+* Cloudflare Worker backend (Cloudflare/): no npm runtime or development
+  dependencies. It uses only the Node.js standard library and Cloudflare
+  runtime APIs.
+* Execution scripts (ExecutionScripts/*.py): Python standard library only.
+
+Apple system frameworks, the Swift toolchain and macOS SDK, Node.js, and the
+Cloudflare runtime are supplied by their respective vendors under their own
+terms and are not distributed in this repository. See THIRD-PARTY-NOTICES.md
+for details and for the registration rules that apply when third-party code is
+introduced in the future.
+
+The names "Aetheris", "Aetheris Science Agent", and the Aetheris logo are not
+licensed under the Apache License, Version 2.0. See the trademark statement in
+README.md and Aetheris-说明书.md.

@@ -209,7 +209,7 @@ Papers/<paper-uuid>/PROJECT_MEMORY.md
 
 ---
 
-## 8. 版本更新与隐私
+## 8. 版本更新、隐私与开源
 
 - 正式版更新源：`https://aetheris-updates.pages.dev/stable/manifest.json`；Dev：`/dev/manifest.json`。
 - 每 24 小时静默检查；更新包需 Ed25519 签名、SHA-256、大小、版本、路径、Bundle ID 与通道校验。下载后由你确认安装，不会静默替换 App。
@@ -234,3 +234,16 @@ Papers/<paper-uuid>/PROJECT_MEMORY.md
 - 云端 KV 的余额与幂等记录不是跨键事务；正式收费前需加强并发一致性。
 - 大规模 DAG 的自动布局以可读分层为主，不承诺所有复杂依赖都无交叉。
 - 崩溃后已保存的文件、事件和项目记忆保留；流式输出与进程内等待状态不能完全还原。
+
+### 开源许可与源码可得性
+
+Aetheris 客户端与 `Cloudflare/` Worker 后端全部源代码开源，不存在 open core、Pro 闭源模块或付费门禁。
+
+- **源码地址**：<https://github.com/MurphyCooperChen/Aetheris-Science-Agent->（默认分支 `main`）。
+- **授权范围**：仓库内客户端与后端源码均按 [Apache License 2.0](LICENSE) 授权，允许使用、修改、商用与再分发；再分发需保留版权行、`LICENSE` 与 `NOTICE`，并在修改过的文件中标注变更。
+- **第三方组件**：App 侧无 SwiftPM 依赖，Cloudflare 侧无 npm 依赖，仅使用 Apple 系统框架、Node.js 标准库与 Cloudflare 运行时。Apple 系统框架、Swift 工具链、Node.js 与 Cloudflare 运行时由各自提供方授权，不随本仓库分发。登记规则见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+- **数据处理边界**：项目、笔记、题录、CSV 副本、导入的 PDF 与运行记录默认保存在本机工作区；不会上传到 Aetheris 服务端。仅在你使用模型、文献检索、浏览器、账户/积分或更新检查时，按上表向对应目标发送必要数据。云端 Worker 不持久化对话、文件或代码正文，但中继在内存中读取请求，并非端到端加密；上游模型服务商按其自身政策处理数据。
+- **密钥存储**：模型 API Key、云端会话主密钥与设备签名私钥存放在 macOS 钥匙串（Keychain）中，可访问性为 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`，不写入工作区文件，也不随仓库或更新包分发。
+- **更新检查**：正式版与 Dev 通道分别每日及手动检查更新清单；更新包需通过 Ed25519 签名、SHA-256、大小、版本、路径、Bundle ID 与通道校验，下载后由你确认安装，不会静默替换 App。
+- **无遥测声明**：当前版本没有遥测、崩溃上报、使用统计或内容共享通道，不会把研究内容用于产品改进；关闭网络后除本地模型外，依赖联网的功能不可用，但本地工作区仍可使用。
+- **商标声明**：Apache-2.0 不授予商标权。“Aetheris”“Aetheris Science Agent”名称与 Aetheris Logo 不在许可证授权范围内，不得用于暗示官方背书；合理描述来源的用法除外。

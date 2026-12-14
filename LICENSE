@@ -199,3 +199,12 @@
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+------------------------------------------------------------------------------
+
+Copyright 2026 Aetheris Project
+
+This repository, including the macOS client and the Cloudflare Worker backend,
+is licensed under the Apache License, Version 2.0. See the full license text
+above, NOTICE, and THIRD-PARTY-NOTICES.md for attribution and third-party
+information. The Aetheris name and logo are not licensed under this License.

@@ -352,6 +352,7 @@ struct GuideApp: View {
                 bullet("本地优先", "当前版本没有账号、云同步、论文检索服务或数据分析上传。")
                 bullet("复制而非引用", "导入后，原位置的 PDF 或 CSV 被移动、删除，通常不影响已导入副本。")
                 bullet("删除需确认", "删除文献会同时删除其 PDF 副本；删除数据集会删除本地数据副本。项目删除不会删除这些文件。")
+                bullet("开源许可", "客户端与 Cloudflare Worker 源码以 Apache-2.0 开源（github.com/MurphyCooperChen/Aetheris-Science-Agent-）；Apple 系统框架不随仓库分发；没有遥测；项目名与 Logo 不在许可证授权范围内。")
             }
         }
     }
