@@ -24,7 +24,7 @@
   "kv_namespaces": [
     {
       "binding": "AETHERIS_KV",
-      "id": "REDACTED_KV_NAMESPACE_ID"
+      "id": "REPLACE_WITH_AETHERIS_KV_NAMESPACE_ID"
     }
   ],
   "d1_databases": [
