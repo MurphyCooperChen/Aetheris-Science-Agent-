@@ -1,0 +1,1913 @@
+From d9108369585f21c4b6d03de7ab072a822f352e996a246a5e09c0720b9c125b3e Mon Sep 17 00:00:00 2001
+From: Aetheris Dev <dev@aetheris.local>
+Date: Tue, 15 Dec 2026 00:50:19 +0800
+Subject: [PATCH] =?UTF-8?q?feat:=20=E5=A2=9E=E5=8A=A0=E8=B4=A6=E5=8F=B7?=
+ =?UTF-8?q?=E9=89=B4=E6=9D=83=E7=9A=84=20stable/beta=20=E6=9B=B4=E6=96=B0?=
+ =?UTF-8?q?=E9=80=9A=E9=81=93?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Worker: 新增 GET /v2/updates/check 与 /v2/updates/download/<channel>/<file>，复用 v2 访问令牌校验，按通道读取 R2 签名清单并比较版本/build
+- Worker: 管理端支持按通道发布清单，写入 KV 通道状态与 D1 update_releases/update_checks 审计；新增 migration 0003 与 R2 绑定
+- Client: AppUpdateManager 登录后走账号通道、Bearer 下载，未登录/令牌失效/通道为空/端点不可用时退回公开清单，签名与 SHA-256 校验保持不变
+- UI: 设置页展示更新通道与账号/公开检查来源
+- Tests: 新增 Worker 鉴权/通道/下载/D1 用例与 Swift 账号通道、降级、下载鉴权用例
+---
+ Cloudflare/README.md                          |  39 +-
+ .../migrations/0003_update_channels.sql       |  33 ++
+ Cloudflare/src/identity-repository.js         |  52 ++-
+ Cloudflare/src/index.js                       |  19 +-
+ Cloudflare/src/rate-limit.js                  |   4 +
+ Cloudflare/src/updates.js                     | 356 +++++++++++++++--
+ Cloudflare/test/d1-sqlite.test.js             |  36 ++
+ Cloudflare/test/updates-v2.test.js            | 361 ++++++++++++++++++
+ Cloudflare/wrangler.jsonc                     |   6 +
+ .../ResearchOS/App/CodexWorkspaceView.swift   |   9 +-
+ .../ResearchOS/App/LabCrewSettingsView.swift  |   2 +-
+ .../ResearchOS/App/SettingsGenericPages.swift |   8 +-
+ .../Services/AppUpdateManager.swift           | 189 ++++++++-
+ .../AppUpdateManagerTests.swift               | 299 ++++++++++++++-
+ 14 files changed, 1362 insertions(+), 51 deletions(-)
+ create mode 100644 Cloudflare/migrations/0003_update_channels.sql
+ create mode 100644 Cloudflare/test/updates-v2.test.js
+
+diff --git a/Cloudflare/README.md b/Cloudflare/README.md
+index 1267740..6a98d74 100644
+--- a/Cloudflare/README.md
++++ b/Cloudflare/README.md
+@@ -14,8 +14,16 @@ npm test
+ 
+ ## 部署（不在本次交付中执行）
+ 
+-1. 在 Cloudflare 创建 KV namespace、名为 `aetheris-identity` 的 D1 database，以及名为 `aetheris-releases` 的 R2 bucket。
+-2. 核对 `wrangler.jsonc` 的 `kv_namespaces` 中 `AETHERIS_KV` ID 是否属于目标环境，并将 `REPLACE_WITH_AETHERIS_D1_DATABASE_ID` 替换为真实 D1 ID；如 database 名称不同，同步修改配置。`AETHERIS_DB` 是 `/v2/auth/*`、设备吊销、刷新轮换和一次性旧会话兑换的必要绑定；未配置时这些接口返回 503。更新分发还需要为 `AETHERIS_RELEASES` 配置 R2 bucket 绑定；当前仓库的 `wrangler.jsonc` 尚未包含该绑定，不能据此认定更新上传/下载已具备生产配置。
++1. 在 Cloudflare 创建 KV namespace、名为 `aetheris-identity` 的 D1 database，以及名为 `aetheris-releases` 的 R2 bucket：
++
++```sh
++npx wrangler kv namespace create AETHERIS_KV
++npx wrangler d1 create aetheris-identity
++npx wrangler r2 bucket create aetheris-releases
++```
++
++把命令输出的 ID 填回 `wrangler.jsonc`。
++2. 核对 `wrangler.jsonc` 的 `kv_namespaces` 中 `AETHERIS_KV` ID 是否属于目标环境，并将 `REPLACE_WITH_AETHERIS_D1_DATABASE_ID` 替换为真实 D1 ID；如 database 名称不同，同步修改配置。`AETHERIS_DB` 是 `/v2/auth/*`、设备吊销、刷新轮换和一次性旧会话兑换的必要绑定；未配置时这些接口返回 503。更新分发使用 `r2_buckets` 中的 `AETHERIS_RELEASES` → `aetheris-releases` 绑定；如 bucket 名称不同，同步修改 `bucket_name`。
+ 3. 设置 secrets（不要写入 `wrangler.jsonc`）：
+ 
+ ```sh
+@@ -30,9 +38,25 @@ npx wrangler secret put AETHERIS_FINGERPRINT_PEPPER
+ `UPSTREAM_BASE_URL` 是非 secret 变量时可加入 `vars`，也可按环境设置；必须为 HTTPS，例如 `https://api.example.com/v1`。不要在日志、客户端或仓库中保存真实 token。
+ 
+ 4. 按需设置非敏感变量：`APP_ORIGIN`（默认 `null`，禁止浏览器跨域；macOS 原生请求不受 CORS 限制）、`ALLOWED_MODELS`（逗号分隔，空为不限制模型名）、`SIGNUP_CREDITS`、`CREDITS_PER_1K_TOKENS`、`PRICE_MULTIPLIER`、`CREDITS_PER_CNY`、`MODEL_PRICING_JSON`、`RELAY_RESERVE_CREDITS`、`RELAY_MODE`。
+-5. 先在本地 D1 或临时环境验证，再由运营方对目标 D1 按顺序应用 `migrations/0001_identity.sql` 和 `0002_legacy_exchange_and_password_verification.sql`。生产执行不属于本次交付，必须单独批准。旧 KV 用户批量迁移默认 dry-run；只有在保留 ID/积分、处理邮箱/ID 冲突并完成 D1 登录验证后，才可由运维调用 `migrateLegacyUsers({ apply: true, clearLegacyPassword: true })`。`clearLegacyPassword` 仍要求账户存在 `legacy_password_verified_at`，单独的运维开关不能清除未验证 verifier。
++5. 先在本地 D1 或临时环境验证，再由运营方对目标 D1 按顺序应用 `migrations/0001_identity.sql`、`0002_legacy_exchange_and_password_verification.sql` 和 `0003_update_channels.sql`（本地可用 `npx wrangler d1 migrations apply aetheris-identity --local`，生产用 `--remote`，执行前必须单独批准）。生产执行不属于本次交付。旧 KV 用户批量迁移默认 dry-run；只有在保留 ID/积分、处理邮箱/ID 冲突并完成 D1 登录验证后，才可由运维调用 `migrateLegacyUsers({ apply: true, clearLegacyPassword: true })`。`clearLegacyPassword` 仍要求账户存在 `legacy_password_verified_at`，单独的运维开关不能清除未验证 verifier。
+ 6. 检查配置后由运营方自行执行 `npx wrangler deploy`；本次交付不执行部署。仓库 `wrangler.jsonc` 显式使用 `RELAY_MODE=beta`，不会因代码默认值而退回匿名 trial。
+ 
++### 发布 stable / beta 更新（示例）
++
++```sh
++# manifest 必须已使用 Ed25519 私钥签名；Worker 只保存原始字段，不代签。
++npx wrangler r2 object put aetheris-releases/updates/stable/Aetheris-0.7.0.zip --file dist/Aetheris-0.7.0.zip
++curl -X PUT "https://<worker-host>/v1/admin/updates/stable/manifest.json" \
++  -H "Authorization: Bearer $ADMIN_TOKEN" \
++  -H "Content-Type: application/json" \
++  --data-binary @stable-manifest.json
++
++# beta 同理，将 stable 换成 beta；写入后 KV update:channel:<channel> 与 D1
++# update_releases 会记录该通道的最新版本。
++```
++
++发布顺序建议先上传 ZIP，再上传 manifest，避免客户端在包尚未就绪时收到更新。
++
+ `RELAY_MODE=beta` 要求有效 v2 访问令牌、账户、设备和会话，不检查余额、不预扣或写积分流水，成功响应带 `X-Aetheris-Billing: beta-free`。过渡期旧 KV Bearer 仅在 `LEGACY_SESSIONS_ENABLED=true` 且尚未兑换时按兼容逻辑接受；完成一次性兑换后立即失效。`trial` 允许匿名调用且始终免费；`closed` 要求登录且有积分并进行预扣/结算；`open` 仅允许 `ADMIN_TOKEN` 管理调用，不经过用户积分。速率限制是 Worker isolate 内存中的 best-effort 固定窗口，不是全局限额或支付级风控。
+ 
+ ## API 摘要
+@@ -50,10 +74,13 @@ npx wrangler secret put AETHERIS_FINGERPRINT_PEPPER
+ | `POST /v1/admin/credits/grant` | 管理员；`{email,amount,reason,idempotencyKey}`，非零整数；同键同指纹重放，同键不同请求 `409` |
+ | `POST /v1/billing/checkout` | `501 payments_not_configured` |
+ | `POST /v1/relay/chat/completions` | 登录会话；OpenAI chat completions 请求，最大 1 MiB；支持 `stream` |
+-| `GET /v1/update/info?currentVersion=1.2.3` | 有更新时在顶层及 `manifest` 返回清单；否则 `updateAvailable:false` |
+-| `GET /updates/manifest.json` | R2 `updates/manifest.json`，公开缓存 60 秒 |
++| `GET /v1/update/info?currentVersion=1.2.3` | 公开；有更新时在顶层及 `manifest` 返回清单；否则 `updateAvailable:false` |
++| `GET /v2/updates/check?channel=stable\|beta&currentVersion=1.2.3&build=12` | 需要登录 Bearer；按通道读取已签名清单并做版本/build 比较，写入 D1 `update_checks` |
++| `GET /v2/updates/download/<channel>/<file>.zip` | 需要登录 Bearer；流式读取 R2 通道更新包，`Cache-Control: private, no-store` |
++| `GET /updates/manifest.json` | R2 `updates/manifest.json`，公开缓存 60 秒（旧版回退） |
+ | `GET /updates/<file>` | 仅 `.json` / `.zip`；读取 R2 `updates/<file>` |
+ | `PUT /v1/admin/updates/<filename>` | 管理员；仅 `manifest.json` 或 `Aetheris-*.zip`，最大 300 MiB，流式写 R2 |
++| `PUT /v1/admin/updates/<channel>/<filename>` | 管理员；通道仅 `stable`/`beta`；清单额外写入 KV 与 D1 `update_releases` |
+ | `GET /v1/health` | `{ok:true,service:"aetheris-cloud",version}` |
+ 
+ ### 代金券积分与真实价格
+@@ -100,3 +127,5 @@ MODEL_PRICING_JSON='{"deepseek-flash":{"inputCNYPerMillion":1,"outputCNYPerMilli
+ ### 更新安全边界
+ 
+ Worker 只存储和分发清单，不验证也不重建签名；`sha256`、`signature` 等字段原样保留。App 必须继续验证 Ed25519 签名、SHA-256、大小和版本，不能因来自此 Worker 而跳过验证。
++
++`/v2/updates/check` 仅用于账号鉴权与通道选择：登录用户优先使用该接口，未登录、令牌失效或端点未部署时 App 退回公开 `/{channel}/manifest.json`。稳定构建请求 `stable`，dev/beta 构建请求 `beta`。两条路径使用同一签名清单格式和本地校验逻辑，因此降级不会降低安装门槛。D1/KV 只记录通道发布元数据与检查审计，不参与信任判断。
+diff --git a/Cloudflare/migrations/0003_update_channels.sql b/Cloudflare/migrations/0003_update_channels.sql
+new file mode 100644
+index 0000000..08b164c
+--- /dev/null
++++ b/Cloudflare/migrations/0003_update_channels.sql
+@@ -0,0 +1,33 @@
++-- Account-authenticated update channels. Channel manifests remain signed in R2;
++-- D1 only records published channel state and per-account check audits.
++
++CREATE TABLE IF NOT EXISTS update_releases (
++  channel TEXT PRIMARY KEY,
++  version TEXT NOT NULL,
++  build TEXT NOT NULL,
++  file TEXT NOT NULL,
++  sha256 TEXT NOT NULL,
++  size INTEGER NOT NULL,
++  key_id TEXT,
++  published_at TEXT,
++  manifest_key TEXT NOT NULL,
++  updated_at INTEGER NOT NULL
++) STRICT;
++
++CREATE TABLE IF NOT EXISTS update_checks (
++  id TEXT PRIMARY KEY,
++  account_id TEXT,
++  device_id TEXT,
++  channel TEXT NOT NULL,
++  current_version TEXT NOT NULL,
++  current_build TEXT,
++  latest_version TEXT,
++  latest_build TEXT,
++  update_available INTEGER NOT NULL CHECK (update_available IN (0, 1)),
++  created_at INTEGER NOT NULL
++) STRICT;
++
++CREATE INDEX IF NOT EXISTS idx_update_checks_account_time
++  ON update_checks(account_id, created_at);
++CREATE INDEX IF NOT EXISTS idx_update_checks_channel_time
++  ON update_checks(channel, created_at);
+diff --git a/Cloudflare/src/identity-repository.js b/Cloudflare/src/identity-repository.js
+index 1159f40..ad72849 100644
+--- a/Cloudflare/src/identity-repository.js
++++ b/Cloudflare/src/identity-repository.js
+@@ -83,6 +83,9 @@ export class IdentityRepository {
+   async consumeNonce(_deviceId, _nonce, _expiresAt, _now) { throw new Error("not implemented"); }
+   async pruneIdentity(_now) { throw new Error("not implemented"); }
+   async addSecurityEvent(_event) { throw new Error("not implemented"); }
++
++  async recordUpdateRelease(_release) { throw new Error("not implemented"); }
++  async recordUpdateCheck(_check) { throw new Error("not implemented"); }
+ }
+ 
+ function checkChanges(result, code = "state_conflict") {
+@@ -582,8 +585,40 @@ export class D1IdentityRepository extends IdentityRepository {
+       this.db.prepare("DELETE FROM security_events WHERE created_at <= ?").bind(
+         now - 90 * 24 * 60 * 60 * 1000,
+       ),
++      this.db.prepare("DELETE FROM update_checks WHERE created_at <= ?").bind(
++        now - 90 * 24 * 60 * 60 * 1000,
++      ),
+     ]);
+   }
++
++  async recordUpdateRelease(release) {
++    await this.run(
++      `INSERT INTO update_releases
++        (channel,version,build,file,sha256,size,key_id,published_at,manifest_key,updated_at)
++       VALUES (?,?,?,?,?,?,?,?,?,?)
++       ON CONFLICT(channel) DO UPDATE SET
++         version=excluded.version, build=excluded.build, file=excluded.file,
++         sha256=excluded.sha256, size=excluded.size, key_id=excluded.key_id,
++         published_at=excluded.published_at, manifest_key=excluded.manifest_key,
++         updated_at=excluded.updated_at`,
++      release.channel, release.version, release.build, release.file,
++      release.sha256, release.size, release.key_id || null,
++      release.published_at || null, release.manifest_key, release.updated_at,
++    );
++  }
++
++  async recordUpdateCheck(check) {
++    await this.run(
++      `INSERT INTO update_checks
++        (id,account_id,device_id,channel,current_version,current_build,
++         latest_version,latest_build,update_available,created_at)
++       VALUES (?,?,?,?,?,?,?,?,?,?)`,
++      check.id, check.account_id || null, check.device_id || null, check.channel,
++      check.current_version, check.current_build || null,
++      check.latest_version || null, check.latest_build || null,
++      check.update_available ? 1 : 0, check.created_at,
++    );
++  }
+ }
+ 
+ function clone(value) {
+@@ -598,7 +633,7 @@ export class MemoryIdentityRepository extends IdentityRepository {
+     this.tables = Object.fromEntries([
+       "accounts", "auth_devices", "auth_sessions", "auth_access_tokens",
+       "refresh_tokens", "auth_invites", "security_events", "auth_nonces",
+-      "legacy_session_exchanges",
++      "legacy_session_exchanges", "update_releases", "update_checks",
+     ].map((name) => [name, new Map()]));
+     for (const [name, rows] of Object.entries(initial)) {
+       for (const row of rows) this.tables[name].set(row.id || row.token_hash, clone(row));
+@@ -1060,6 +1095,21 @@ export class MemoryIdentityRepository extends IdentityRepository {
+       for (const [key, row] of this.tables.security_events) {
+         if (row.created_at <= cutoff) this.tables.security_events.delete(key);
+       }
++      for (const [key, row] of this.tables.update_checks) {
++        if (row.created_at <= cutoff) this.tables.update_checks.delete(key);
++      }
++    });
++  }
++
++  async recordUpdateRelease(release) {
++    return this.serialize(async () => {
++      this.tables.update_releases.set(release.channel, clone(release));
++    });
++  }
++
++  async recordUpdateCheck(check) {
++    return this.serialize(async () => {
++      this.tables.update_checks.set(check.id, clone(check));
+     });
+   }
+ }
+diff --git a/Cloudflare/src/index.js b/Cloudflare/src/index.js
+index 27776b6..a21f740 100644
+--- a/Cloudflare/src/index.js
++++ b/Cloudflare/src/index.js
+@@ -23,7 +23,13 @@ import {
+ } from "./routes-v2-auth.js";
+ import { relayChat } from "./relay.js";
+ import { publicModelCatalog } from "./models.js";
+-import { getUpdate, putUpdate, updateInfo } from "./updates.js";
++import {
++  checkUpdateV2,
++  downloadUpdateV2,
++  getUpdate,
++  putUpdate,
++  updateInfo,
++} from "./updates.js";
+ 
+ const ROUTE_METHODS = new Map([
+   ["/v1/auth/register", ["POST"]],
+@@ -47,6 +53,7 @@ const ROUTE_METHODS = new Map([
+   ["/v1/relay/chat/completions", ["POST"]],
+   ["/v1/models", ["GET"]],
+   ["/v1/update/info", ["GET"]],
++  ["/v2/updates/check", ["GET"]],
+   ["/v1/health", ["GET"]],
+ ]);
+ 
+@@ -98,6 +105,12 @@ async function dispatch(request, env, config, url, origin, ctx) {
+     }
+     return json((await putUpdate(request, env, pathname)).body, 201, origin);
+   }
++  if (pathname.startsWith("/v2/updates/download/")) {
++    if (method !== "GET") {
++      throw new HttpError(405, "method_not_allowed", "不支持该请求方法。");
++    }
++    return downloadUpdateV2(request, env, config, pathname);
++  }
+   if (pathname.startsWith("/updates/")) {
+     if (method !== "GET") {
+       throw new HttpError(405, "method_not_allowed", "不支持该请求方法。");
+@@ -219,6 +232,10 @@ async function dispatch(request, env, config, url, origin, ctx) {
+       const result = await updateInfo(request, env, url);
+       return json(result.body, result.status, origin);
+     }
++    case "/v2/updates/check": {
++      const result = await checkUpdateV2(request, env, config, url);
++      return json(result.body, result.status, origin);
++    }
+     default:
+       if (deviceRevokeMatch && pathname.startsWith("/v2/devices/")) {
+         const result = await revokeDeviceV2(request, env, config, url, deviceRevokeMatch[1]);
+diff --git a/Cloudflare/src/rate-limit.js b/Cloudflare/src/rate-limit.js
+index b9659c6..4301d6f 100644
+--- a/Cloudflare/src/rate-limit.js
++++ b/Cloudflare/src/rate-limit.js
+@@ -20,6 +20,8 @@ const LIMITS = {
+   updates_admin: 30,
+   updates_public: 180,
+   update_info: 120,
++  update_check: 120,
++  update_download: 60,
+   health: 120,
+   billing: 20,
+ };
+@@ -38,6 +40,8 @@ export function rateLimitRoute(pathname, method) {
+   if (pathname === "/v1/models") return "model_catalog";
+   if (pathname.startsWith("/v1/admin/updates/")) return "updates_admin";
+   if (pathname === "/v1/update/info") return "update_info";
++  if (pathname === "/v2/updates/check") return "update_check";
++  if (pathname.startsWith("/v2/updates/download/")) return "update_download";
+   if (pathname.startsWith("/updates/")) return "updates_public";
+   if (pathname === "/v1/health") return "health";
+   if (pathname === "/v1/billing/checkout") return "billing";
+diff --git a/Cloudflare/src/updates.js b/Cloudflare/src/updates.js
+index 39d10c7..9f7535c 100644
+--- a/Cloudflare/src/updates.js
++++ b/Cloudflare/src/updates.js
+@@ -1,8 +1,13 @@
+ import { MAX_UPDATE_BODY_BYTES } from "./config.js";
+ import { HttpError, requireAdmin } from "./http.js";
++import { repositoryFor } from "./identity-repository.js";
++import { authenticateAccessOrLegacy } from "./routes-v2-auth.js";
+ 
+ const MANIFEST_KEY = "updates/manifest.json";
+ const MAX_VERSION_LENGTH = 40;
++const MAX_MANIFEST_BYTES = 1024 * 1024;
++const UPDATE_CHANNELS = ["stable", "beta"];
++const CHANNEL_STATE_PREFIX = "update:channel:";
+ 
+ function decodePath(value) {
+   try {
+@@ -12,7 +17,7 @@ function decodePath(value) {
+   }
+ }
+ 
+-function safeRelativePath(path, { admin = false } = {}) {
++function safeRelativePath(path, { admin = false, download = false } = {}) {
+   if (!path || path.length > 240 || path.startsWith("/") || path.includes("\\")) return null;
+   const parts = path.split("/");
+   if (parts.some((part) => !part || part === "." || part === ".." || /[\u0000-\u001f\u007f]/.test(part))) {
+@@ -20,6 +25,7 @@ function safeRelativePath(path, { admin = false } = {}) {
+   }
+   const filename = parts[parts.length - 1];
+   if (!/\.(?:json|zip)$/i.test(filename)) return null;
++  if (download && !/\.zip$/i.test(filename)) return null;
+   if (admin && parts.length !== 1) return null;
+   if (admin && filename !== "manifest.json" && !/^Aetheris-[A-Za-z0-9][A-Za-z0-9._-]{0,180}\.zip$/.test(filename)) {
+     return null;
+@@ -27,6 +33,25 @@ function safeRelativePath(path, { admin = false } = {}) {
+   return path;
+ }
+ 
++export function parseUpdateChannel(value, { fallback = null } = {}) {
++  if (value === undefined || value === null || value === "") {
++    if (fallback) return fallback;
++    throw new HttpError(400, "invalid_channel", "更新通道仅支持 stable 或 beta。");
++  }
++  if (typeof value !== "string" || !UPDATE_CHANNELS.includes(value)) {
++    throw new HttpError(400, "invalid_channel", "更新通道仅支持 stable 或 beta。");
++  }
++  return value;
++}
++
++function channelManifestKey(channel) {
++  return `updates/${channel}/manifest.json`;
++}
++
++function channelStateKey(channel) {
++  return `${CHANNEL_STATE_PREFIX}${channel}`;
++}
++
+ function contentType(filename) {
+   return filename.toLowerCase().endsWith(".json")
+     ? "application/json; charset=utf-8"
+@@ -106,6 +131,19 @@ export function compareVersions(left, right) {
+   return 0;
+ }
+ 
++/** Build numbers are decimal strings; compare by value, not lexicographically. */
++export function compareBuildNumbers(left, right) {
++  const normalize = (value) => {
++    const trimmed = String(value).replace(/^0+/, "");
++    return trimmed === "" ? "0" : trimmed;
++  };
++  const a = normalize(left);
++  const b = normalize(right);
++  if (a.length !== b.length) return a.length > b.length ? 1 : -1;
++  if (a === b) return 0;
++  return a > b ? 1 : -1;
++}
++
+ function validateVersion(value, field) {
+   if (typeof value !== "string" || !value.trim() || value.length > MAX_VERSION_LENGTH ||
+       !/^[0-9A-Za-z][0-9A-Za-z._+-]*$/.test(value.trim())) {
+@@ -114,15 +152,14 @@ function validateVersion(value, field) {
+   return value.trim();
+ }
+ 
+-export async function updateInfo(request, env, url) {
+-  const currentVersion = validateVersion(url.searchParams.get("currentVersion"), "currentVersion");
+-  const object = await env.AETHERIS_RELEASES.get(MANIFEST_KEY);
+-  if (!object) {
+-    return {
+-      status: 200,
+-      body: { updateAvailable: false, currentVersion, latestVersion: null, manifest: null },
+-    };
++function validateBuild(value, field) {
++  if (typeof value !== "string" || !/^\d{1,20}$/.test(value) || /^0+$/.test(value)) {
++    throw new HttpError(400, "invalid_build", `${field} 无效。`);
+   }
++  return value;
++}
++
++async function loadManifestObject(object) {
+   let manifest;
+   try {
+     manifest = await object.json();
+@@ -133,12 +170,35 @@ export async function updateInfo(request, env, url) {
+       typeof manifest.version !== "string") {
+     throw new HttpError(502, "invalid_update_manifest", "更新清单格式无效。");
+   }
+-  let latestVersion;
+   try {
+-    latestVersion = validateVersion(manifest.version, "manifest.version");
++    validateVersion(manifest.version, "manifest.version");
+   } catch {
+     throw new HttpError(502, "invalid_update_manifest", "更新清单版本格式无效。");
+   }
++  return manifest;
++}
++
++function updateAvailableFor(manifest, currentVersion, currentBuild) {
++  const versionComparison = compareVersions(manifest.version, currentVersion);
++  if (versionComparison < 0) return false;
++  if (!currentBuild) return versionComparison > 0;
++  // A client that reports a build expects a strictly newer build as well; this
++  // prevents re-offering the same binary under a bumped marketing version.
++  if (typeof manifest.build !== "string" || !/^\d{1,20}$/.test(manifest.build)) return false;
++  return compareBuildNumbers(manifest.build, currentBuild) > 0;
++}
++
++export async function updateInfo(request, env, url) {
++  const currentVersion = validateVersion(url.searchParams.get("currentVersion"), "currentVersion");
++  const object = await env.AETHERIS_RELEASES.get(MANIFEST_KEY);
++  if (!object) {
++    return {
++      status: 200,
++      body: { updateAvailable: false, currentVersion, latestVersion: null, manifest: null },
++    };
++  }
++  const manifest = await loadManifestObject(object);
++  const latestVersion = manifest.version.trim();
+   const updateAvailable = compareVersions(latestVersion, currentVersion) > 0;
+   if (!updateAvailable) {
+     return {
+@@ -158,6 +218,147 @@ export async function updateInfo(request, env, url) {
+   };
+ }
+ 
++async function resolveManifestKey(env, channel) {
++  try {
++    const state = await env.AETHERIS_KV.get(channelStateKey(channel), "json");
++    if (state && typeof state.manifestKey === "string" &&
++        /^updates\/(?:stable|beta)\/manifest\.json$/.test(state.manifestKey)) {
++      return state.manifestKey;
++    }
++  } catch {
++    // KV is an optimization/audit record here; a miss must not break updates.
++  }
++  return channelManifestKey(channel);
++}
++
++async function recordUpdateCheck(env, context, config, fields) {
++  if (!env.IDENTITY_REPOSITORY && !env.AETHERIS_DB) return;
++  try {
++    const repository = context?.repository ?? repositoryFor(env);
++    await repository.recordUpdateCheck({
++      id: crypto.randomUUID(),
++      account_id: context?.account?.id ?? context?.user?.id ?? null,
++      device_id: context?.device?.id ?? null,
++      channel: fields.channel,
++      current_version: fields.currentVersion,
++      current_build: fields.currentBuild ?? null,
++      latest_version: fields.latestVersion ?? null,
++      latest_build: fields.latestBuild ?? null,
++      update_available: fields.updateAvailable ? 1 : 0,
++      created_at: typeof config?.now === "function" ? config.now() : Date.now(),
++    });
++  } catch {
++    // Update delivery must not fail because the audit write failed.
++  }
++}
++
++/**
++ * Account-authenticated update check. The Worker only selects and forwards the
++ * signed manifest; Ed25519 signature, checksum, size and downgrade checks
++ * remain mandatory in the client.
++ */
++export async function checkUpdateV2(request, env, config, url) {
++  const context = await authenticateAccessOrLegacy(request, env, config);
++  const channel = parseUpdateChannel(url.searchParams.get("channel"), { fallback: "stable" });
++  const currentVersion = validateVersion(url.searchParams.get("currentVersion"), "currentVersion");
++  const rawBuild = url.searchParams.get("build");
++  const currentBuild = rawBuild === null || rawBuild === ""
++    ? null
++    : validateBuild(rawBuild, "build");
++
++  let object = await env.AETHERIS_RELEASES.get(await resolveManifestKey(env, channel));
++  // Legacy root manifests predate channels and are treated as stable only.
++  if (!object && channel === "stable") {
++    object = await env.AETHERIS_RELEASES.get(MANIFEST_KEY);
++  }
++
++  if (!object) {
++    await recordUpdateCheck(env, context, config, {
++      channel, currentVersion, currentBuild,
++      latestVersion: null, latestBuild: null, updateAvailable: false,
++    });
++    return {
++      status: 200,
++      body: {
++        channel,
++        updateAvailable: false,
++        currentVersion,
++        currentBuild,
++        latestVersion: null,
++        latestBuild: null,
++        manifest: null,
++        download: null,
++      },
++    };
++  }
++
++  const manifest = await loadManifestObject(object);
++  const latestVersion = manifest.version.trim();
++  const latestBuild = typeof manifest.build === "string" ? manifest.build : null;
++  const updateAvailable = updateAvailableFor(manifest, currentVersion, currentBuild);
++  const file = updateAvailable && typeof manifest.file === "string"
++    ? safeRelativePath(manifest.file, { download: true })
++    : null;
++  const download = file
++    ? {
++      path: `/v2/updates/download/${channel}/${file}`,
++      url: new URL(`/v2/updates/download/${channel}/${file}`, url.origin).toString(),
++    }
++    : null;
++
++  await recordUpdateCheck(env, context, config, {
++    channel, currentVersion, currentBuild,
++    latestVersion, latestBuild, updateAvailable,
++  });
++
++  return {
++    status: 200,
++    body: {
++      channel,
++      updateAvailable,
++      currentVersion,
++      currentBuild,
++      latestVersion,
++      latestBuild,
++      manifest: updateAvailable ? manifest : null,
++      download,
++    },
++  };
++}
++
++/** Account-authenticated download. Files are never publicly cacheable here. */
++export async function downloadUpdateV2(request, env, config, pathname) {
++  await authenticateAccessOrLegacy(request, env, config);
++  const prefix = "/v2/updates/download/";
++  const rest = decodePath(pathname.slice(prefix.length));
++  const separator = rest.indexOf("/");
++  if (separator <= 0) {
++    throw new HttpError(400, "invalid_update_file", "更新下载路径无效。");
++  }
++  const channel = parseUpdateChannel(rest.slice(0, separator));
++  const relative = safeRelativePath(rest.slice(separator + 1), { download: true });
++  if (!relative) {
++    throw new HttpError(400, "invalid_update_file", "只允许下载 .zip 更新文件。");
++  }
++
++  let key = `updates/${channel}/${relative}`;
++  let object = await env.AETHERIS_RELEASES.get(key);
++  if (!object && channel === "stable") {
++    key = `updates/${relative}`;
++    object = await env.AETHERIS_RELEASES.get(key);
++  }
++  if (!object) throw new HttpError(404, "update_not_found", "更新文件不存在。");
++
++  return new Response(object.body, {
++    status: 200,
++    headers: {
++      ...objectHeaders(object, key),
++      "Cache-Control": "private, no-store",
++      "Vary": "Authorization",
++    },
++  });
++}
++
+ async function limitStream(body, limit) {
+   if (!body) throw new HttpError(400, "empty_body", "上传内容不能为空。");
+   const reader = body.getReader();
+@@ -187,37 +388,136 @@ async function limitStream(body, limit) {
+   });
+ }
+ 
++function parseChannelManifest(bytes) {
++  let manifest;
++  try {
++    manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
++  } catch {
++    throw new HttpError(400, "invalid_update_manifest", "更新清单必须是有效 JSON。");
++  }
++  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
++    throw new HttpError(400, "invalid_update_manifest", "更新清单必须是 JSON 对象。");
++  }
++  try {
++    validateVersion(manifest.version, "manifest.version");
++    validateBuild(manifest.build, "manifest.build");
++  } catch {
++    throw new HttpError(400, "invalid_update_manifest", "更新清单版本或 build 无效。");
++  }
++  if (typeof manifest.sha256 !== "string" || !/^[0-9a-fA-F]{64}$/.test(manifest.sha256)) {
++    throw new HttpError(400, "invalid_update_manifest", "更新清单 sha256 无效。");
++  }
++  if (typeof manifest.signature !== "string" || !manifest.signature || manifest.signature.length > 8192) {
++    throw new HttpError(400, "invalid_update_manifest", "更新清单签名无效。");
++  }
++  if (!Number.isSafeInteger(manifest.size) || manifest.size <= 0) {
++    throw new HttpError(400, "invalid_update_manifest", "更新清单 size 无效。");
++  }
++  if (!safeRelativePath(manifest.file, { download: true })) {
++    throw new HttpError(400, "invalid_update_manifest", "更新清单 file 无效。");
++  }
++  return manifest;
++}
++
++async function recordChannelRelease(env, channel, manifest, manifestKey) {
++  const state = {
++    channel,
++    version: manifest.version,
++    build: manifest.build,
++    file: manifest.file,
++    sha256: manifest.sha256.toLowerCase(),
++    size: manifest.size,
++    keyID: typeof manifest.keyID === "string" ? manifest.keyID : null,
++    publishedAt: typeof manifest.publishedAt === "string" ? manifest.publishedAt : null,
++    manifestKey,
++    updatedAt: new Date().toISOString(),
++  };
++  try {
++    await env.AETHERIS_KV.put(channelStateKey(channel), JSON.stringify(state));
++  } catch {
++    // Publishing already succeeded in R2; a KV audit failure is non-fatal.
++  }
++  if (!env.IDENTITY_REPOSITORY && !env.AETHERIS_DB) return;
++  try {
++    await repositoryFor(env).recordUpdateRelease({
++      channel,
++      version: state.version,
++      build: state.build,
++      file: state.file,
++      sha256: state.sha256,
++      size: state.size,
++      key_id: state.keyID,
++      published_at: state.publishedAt,
++      manifest_key: manifestKey,
++      updated_at: Date.now(),
++    });
++  } catch {
++    // Same as above: never turn a successful upload into a failed request.
++  }
++}
++
+ export async function putUpdate(request, env, pathname) {
+   requireAdmin(request, env);
+   const prefix = "/v1/admin/updates/";
+-  const filename = safeRelativePath(decodePath(pathname.slice(prefix.length)), { admin: true });
++  const rest = decodePath(pathname.slice(prefix.length));
++  const separator = rest.indexOf("/");
++  let channel = null;
++  let filename;
++  if (separator > 0 && UPDATE_CHANNELS.includes(rest.slice(0, separator))) {
++    channel = rest.slice(0, separator);
++    filename = safeRelativePath(rest.slice(separator + 1), { admin: true });
++  } else {
++    filename = safeRelativePath(rest, { admin: true });
++  }
+   if (!filename) {
+     throw new HttpError(400, "invalid_filename", "仅允许 manifest.json 和 Aetheris-*.zip。");
+   }
++  const key = channel ? `updates/${channel}/${filename}` : `updates/${filename}`;
++
+   const declared = Number(request.headers.get("content-length") || 0);
+   if (!Number.isFinite(declared) || declared < 0 || declared > MAX_UPDATE_BODY_BYTES) {
+     throw new HttpError(413, "body_too_large", "更新包不得超过 300MB。");
+   }
+   if (!request.body) throw new HttpError(400, "empty_body", "上传内容不能为空。");
+-  const key = `updates/${filename}`;
+-  const body = await limitStream(request.body, MAX_UPDATE_BODY_BYTES);
+-  let result;
+-  try {
+-    result = await env.AETHERIS_RELEASES.put(key, body, {
+-      httpMetadata: {
+-        contentType: contentType(filename),
+-        cacheControl: cacheControl(key),
+-      },
+-    });
+-  } catch (error) {
+-    if (error instanceof HttpError) throw error;
+-    throw error;
++
++  // Channel manifests are small and must be structurally recorded, so buffer
++  // only those. ZIP payloads keep the streaming path.
++  const isChannelManifest = channel !== null && filename === "manifest.json";
++  let body;
++  let manifest = null;
++  if (isChannelManifest) {
++    if (declared > MAX_MANIFEST_BYTES) {
++      throw new HttpError(413, "body_too_large", "更新清单不得超过 1MB。");
++    }
++    const bytes = new Uint8Array(await request.arrayBuffer());
++    if (bytes.byteLength === 0) throw new HttpError(400, "empty_body", "上传内容不能为空。");
++    if (bytes.byteLength > MAX_MANIFEST_BYTES) {
++      throw new HttpError(413, "body_too_large", "更新清单不得超过 1MB。");
++    }
++    manifest = parseChannelManifest(bytes);
++    body = bytes;
++  } else {
++    body = await limitStream(request.body, MAX_UPDATE_BODY_BYTES);
+   }
++
++  const result = await env.AETHERIS_RELEASES.put(key, body, {
++    httpMetadata: {
++      contentType: contentType(filename),
++      cacheControl: channel ? "public, max-age=60" : cacheControl(key),
++    },
++  });
++
++  if (manifest) {
++    await recordChannelRelease(env, channel, manifest, key);
++  }
++
+   return {
+     status: 201,
+     body: {
+       ok: true,
+       key,
++      channel,
++      version: manifest?.version ?? null,
+       size: result?.size ?? null,
+       etag: result?.httpEtag || result?.etag || null,
+     },
+@@ -227,3 +527,9 @@ export async function putUpdate(request, env, pathname) {
+ export function assertGet(request) {
+   assertMethod(request, ["GET"]);
+ }
++
++function assertMethod(request, allowed) {
++  if (!allowed.includes(request.method)) {
++    throw new HttpError(405, "method_not_allowed", "不支持该请求方法。");
++  }
++}
+diff --git a/Cloudflare/test/d1-sqlite.test.js b/Cloudflare/test/d1-sqlite.test.js
+index a5a47d2..6e862fe 100644
+--- a/Cloudflare/test/d1-sqlite.test.js
++++ b/Cloudflare/test/d1-sqlite.test.js
+@@ -109,3 +109,39 @@ test("nonce uniqueness and account deletion cleanup SQL execute locally", async
+   const event = await repository.first("SELECT * FROM security_events WHERE id = ?", "event-1");
+   assert.equal(event.account_id, null);
+ });
++
++test("update channel release and check records execute and prune on SQLite", async () => {
++  const { repository } = createSQLiteRepository();
++  await repository.recordUpdateRelease({
++    channel: "stable", version: "1.2.0", build: "12",
++    file: "Aetheris-1.2.0.zip", sha256: "a".repeat(64), size: 1024,
++    key_id: "release-v1", published_at: "2026-12-15T00:00:00Z",
++    manifest_key: "updates/stable/manifest.json", updated_at: now,
++  });
++  await repository.recordUpdateRelease({
++    channel: "stable", version: "1.3.0", build: "13",
++    file: "Aetheris-1.3.0.zip", sha256: "b".repeat(64), size: 2048,
++    key_id: "release-v1", published_at: null,
++    manifest_key: "updates/stable/manifest.json", updated_at: now + 1,
++  });
++  const release = await repository.first("SELECT * FROM update_releases WHERE channel = ?", "stable");
++  assert.equal(release.version, "1.3.0");
++  assert.equal(release.build, "13");
++
++  await repository.recordUpdateCheck({
++    id: "check-1", account_id: "account-1", device_id: "device-1",
++    channel: "stable", current_version: "1.2.0", current_build: "12",
++    latest_version: "1.3.0", latest_build: "13", update_available: 1,
++    created_at: now,
++  });
++  const check = await repository.first("SELECT * FROM update_checks WHERE id = ?", "check-1");
++  assert.equal(check.update_available, 1);
++  assert.equal(check.latest_build, "13");
++
++  await repository.pruneIdentity(now + 91 * 86400_000);
++  assert.equal(await repository.first("SELECT * FROM update_checks WHERE id = ?", "check-1"), null);
++  assert.notEqual(
++    await repository.first("SELECT * FROM update_releases WHERE channel = ?", "stable"),
++    null,
++  );
++});
+diff --git a/Cloudflare/test/updates-v2.test.js b/Cloudflare/test/updates-v2.test.js
+new file mode 100644
+index 0000000..73540d3
+--- /dev/null
++++ b/Cloudflare/test/updates-v2.test.js
+@@ -0,0 +1,361 @@
++import test, { beforeEach } from "node:test";
++import assert from "node:assert/strict";
++import worker from "../src/index.js";
++import { MemoryIdentityRepository } from "../src/identity-repository.js";
++import { clearRateLimits } from "../src/rate-limit.js";
++import { sha256Hex } from "../src/security.js";
++
++const ADMIN_TOKEN = "test-admin-token-not-a-real-secret";
++
++class MemoryKV {
++  constructor() { this.data = new Map(); }
++  async get(key, type) {
++    if (!this.data.has(key)) return null;
++    const value = this.data.get(key);
++    return type === "json" ? JSON.parse(value) : value;
++  }
++  async put(key, value) { this.data.set(key, String(value)); }
++  async delete(key) { this.data.delete(key); }
++  async list({ prefix = "", limit = 1000 } = {}) {
++    const keys = [...this.data.keys()].filter((key) => key.startsWith(prefix)).sort();
++    return { keys: keys.slice(0, limit).map((name) => ({ name })) };
++  }
++}
++
++async function readStream(stream) {
++  if (!stream) return new Uint8Array();
++  const reader = stream.getReader();
++  const chunks = [];
++  let total = 0;
++  while (true) {
++    const { done, value } = await reader.read();
++    if (done) break;
++    chunks.push(value);
++    total += value.byteLength;
++  }
++  const result = new Uint8Array(total);
++  let offset = 0;
++  for (const chunk of chunks) {
++    result.set(chunk, offset);
++    offset += chunk.byteLength;
++  }
++  return result;
++}
++
++class MemoryR2 {
++  constructor() { this.objects = new Map(); }
++  async put(key, body) {
++    const bytes = body instanceof Uint8Array ? body : await readStream(body);
++    const etag = `"etag-${this.objects.size + 1}"`;
++    this.objects.set(key, { key, bytes, size: bytes.byteLength, httpEtag: etag, etag });
++    return { key, size: bytes.byteLength, httpEtag: etag };
++  }
++  async get(key) {
++    const object = this.objects.get(key);
++    if (!object) return null;
++    return {
++      size: object.size,
++      httpEtag: object.httpEtag,
++      etag: object.etag,
++      uploaded: new Date().toISOString(),
++      body: new Response(object.bytes).body,
++      async json() { return JSON.parse(new TextDecoder().decode(object.bytes)); },
++    };
++  }
++}
++
++function makeEnv() {
++  return {
++    AETHERIS_KV: new MemoryKV(),
++    AETHERIS_RELEASES: new MemoryR2(),
++    IDENTITY_REPOSITORY: new MemoryIdentityRepository(),
++    ADMIN_TOKEN,
++    PBKDF2_ITERATIONS: "1000",
++    AETHERIS_PASSWORD_PEPPER: "test-only-password-pepper-not-production",
++    AETHERIS_FINGERPRINT_PEPPER: "test-only-fingerprint-pepper-not-production",
++    LEGACY_SESSIONS_ENABLED: "true",
++    RELAY_MODE: "beta",
++  };
++}
++
++function makeRequest(path, { method = "GET", token, admin, rawBody, headers = {} } = {}) {
++  const finalHeaders = new Headers(headers);
++  if (token) finalHeaders.set("authorization", `Bearer ${token}`);
++  if (admin) finalHeaders.set("authorization", `Bearer ${ADMIN_TOKEN}`);
++  if (rawBody !== undefined) finalHeaders.set("content-type", "application/json");
++  finalHeaders.set("CF-Connecting-IP", "203.0.113.70");
++  return new Request(`https://api.aetheris.test${path}`, {
++    method, headers: finalHeaders, body: rawBody,
++  });
++}
++
++async function call(env, path, options = {}) {
++  const response = await worker.fetch(makeRequest(path, options), env, { waitUntil() {} });
++  const contentType = response.headers.get("content-type") || "";
++  const body = contentType.includes("json") ? await response.json() : null;
++  return {
++    status: response.status,
++    headers: response.headers,
++    body,
++    text: body ? null : await response.text(),
++  };
++}
++
++async function seedSession(repository) {
++  const now = Date.now();
++  const account = await repository.createAccount({
++    id: "account-updates",
++    email: "updates@example.com",
++    display_name: "Updates",
++    password_verifier: "{}",
++    password_upgrade_required: 0,
++    created_at: now,
++    updated_at: now,
++  });
++  const device = await repository.createDevice({
++    id: "device-updates",
++    account_id: account.id,
++    public_key: "updates-test-public-key",
++    name: "Mac",
++    platform: "macOS",
++    status: "active",
++    created_at: now,
++    last_used_at: now,
++  });
++  const session = await repository.createSession({
++    id: "session-updates",
++    account_id: account.id,
++    device_id: device.id,
++    status: "active",
++    absolute_expires_at: now + 24 * 60 * 60 * 1000,
++    created_at: now,
++    last_used_at: now,
++  });
++  const token = `at_${"u".repeat(43)}`;
++  await repository.createAccessToken({
++    token_hash: await sha256Hex(token),
++    session_id: session.id,
++    account_id: account.id,
++    device_id: device.id,
++    expires_at: now + 60 * 60 * 1000,
++    created_at: now,
++  });
++  return { token, account, device };
++}
++
++function manifest(version, build, file = `Aetheris-${version}.zip`) {
++  return {
++    version,
++    build,
++    minimumOS: "14.0",
++    notes: `release ${version}`,
++    file,
++    sha256: "a".repeat(64),
++    signature: "c2lnbmF0dXJl",
++    size: 1024,
++    publishedAt: "2026-12-15T00:00:00Z",
++    keyID: "release-v1",
++  };
++}
++
++async function putManifest(env, channel, value) {
++  await env.AETHERIS_RELEASES.put(
++    `updates/${channel}/manifest.json`,
++    new TextEncoder().encode(JSON.stringify(value)),
++  );
++}
++
++beforeEach(() => {
++  clearRateLimits();
++});
++
++test("authenticated update check rejects anonymous callers and records a D1 audit", async () => {
++  const env = makeEnv();
++  const { token } = await seedSession(env.IDENTITY_REPOSITORY);
++  await putManifest(env, "stable", manifest("1.2.0", "12"));
++
++  const anonymous = await call(env, "/v2/updates/check?channel=stable&currentVersion=1.1.0&build=11");
++  assert.equal(anonymous.status, 401);
++
++  const result = await call(
++    env,
++    "/v2/updates/check?channel=stable&currentVersion=1.1.0&build=11",
++    { token },
++  );
++  assert.equal(result.status, 200);
++  assert.equal(result.body.channel, "stable");
++  assert.equal(result.body.updateAvailable, true);
++  assert.equal(result.body.latestVersion, "1.2.0");
++  assert.equal(result.body.latestBuild, "12");
++  assert.equal(result.body.manifest.signature, "c2lnbmF0dXJl");
++  assert.equal(result.body.manifest.sha256, "a".repeat(64));
++  assert.equal(
++    result.body.download.path,
++    "/v2/updates/download/stable/Aetheris-1.2.0.zip",
++  );
++
++  const checks = env.IDENTITY_REPOSITORY.rows("update_checks");
++  assert.equal(checks.length, 1);
++  assert.equal(checks[0].account_id, "account-updates");
++  assert.equal(checks[0].device_id, "device-updates");
++  assert.equal(checks[0].channel, "stable");
++  assert.equal(checks[0].current_version, "1.1.0");
++  assert.equal(checks[0].latest_version, "1.2.0");
++  assert.equal(checks[0].update_available, 1);
++
++  const latest = await call(
++    env,
++    "/v2/updates/check?channel=stable&currentVersion=1.2.0&build=12",
++    { token },
++  );
++  assert.equal(latest.status, 200);
++  assert.equal(latest.body.updateAvailable, false);
++  assert.equal(latest.body.manifest, null);
++  assert.equal(latest.body.download, null);
++});
++
++test("stable and beta channels stay isolated and same-version build bumps are offered", async () => {
++  const env = makeEnv();
++  const { token } = await seedSession(env.IDENTITY_REPOSITORY);
++  await putManifest(env, "stable", manifest("1.2.0", "12"));
++  await putManifest(env, "beta", manifest("2.0.0", "20"));
++
++  const beta = await call(
++    env,
++    "/v2/updates/check?channel=beta&currentVersion=1.9.0&build=19",
++    { token },
++  );
++  assert.equal(beta.status, 200);
++  assert.equal(beta.body.latestVersion, "2.0.0");
++  assert.equal(beta.body.updateAvailable, true);
++
++  const stable = await call(
++    env,
++    "/v2/updates/check?channel=stable&currentVersion=1.9.0&build=19",
++    { token },
++  );
++  assert.equal(stable.body.latestVersion, "1.2.0");
++  assert.equal(stable.body.updateAvailable, false);
++
++  const buildOnly = await call(
++    env,
++    "/v2/updates/check?channel=stable&currentVersion=1.2.0&build=11",
++    { token },
++  );
++  assert.equal(buildOnly.body.updateAvailable, true);
++
++  const downgrade = await call(
++    env,
++    "/v2/updates/check?channel=stable&currentVersion=1.2.0&build=13",
++    { token },
++  );
++  assert.equal(downgrade.body.updateAvailable, false);
++
++  const invalid = await call(
++    env,
++    "/v2/updates/check?channel=nightly&currentVersion=1.0.0",
++    { token },
++  );
++  assert.equal(invalid.status, 400);
++  assert.equal(invalid.body.error.code, "invalid_channel");
++});
++
++test("authenticated download requires a session and only serves channel zips", async () => {
++  const env = makeEnv();
++  const { token } = await seedSession(env.IDENTITY_REPOSITORY);
++  await env.AETHERIS_RELEASES.put(
++    "updates/stable/Aetheris-1.2.0.zip",
++    new TextEncoder().encode("signed zip bytes"),
++  );
++
++  const anonymous = await call(env, "/v2/updates/download/stable/Aetheris-1.2.0.zip");
++  assert.equal(anonymous.status, 401);
++
++  const result = await call(
++    env,
++    "/v2/updates/download/stable/Aetheris-1.2.0.zip",
++    { token },
++  );
++  assert.equal(result.status, 200);
++  assert.equal(result.headers.get("content-type"), "application/zip");
++  assert.equal(result.headers.get("cache-control"), "private, no-store");
++  assert.equal(result.text, "signed zip bytes");
++
++  const traversal = await call(
++    env,
++    "/v2/updates/download/stable/..%2Fsecret.zip",
++    { token },
++  );
++  assert.equal(traversal.status, 400);
++
++  const json = await call(
++    env,
++    "/v2/updates/download/stable/manifest.json",
++    { token },
++  );
++  assert.equal(json.status, 400);
++
++  const missing = await call(
++    env,
++    "/v2/updates/download/beta/Aetheris-9.9.9.zip",
++    { token },
++  );
++  assert.equal(missing.status, 404);
++
++  const publicDownload = await call(env, "/updates/Aetheris-1.2.0.zip");
++  assert.equal(publicDownload.status, 404);
++
++  await env.AETHERIS_RELEASES.put(
++    "updates/Aetheris-0.9.0.zip",
++    new TextEncoder().encode("legacy zip"),
++  );
++  const legacy = await call(env, "/v2/updates/download/stable/Aetheris-0.9.0.zip", { token });
++  assert.equal(legacy.status, 200);
++  assert.equal(legacy.text, "legacy zip");
++});
++
++test("admin channel publish records KV state and D1 release metadata", async () => {
++  const env = makeEnv();
++  const { token } = await seedSession(env.IDENTITY_REPOSITORY);
++  const body = JSON.stringify(manifest("2.0.0", "20"));
++
++  const published = await call(env, "/v1/admin/updates/beta/manifest.json", {
++    method: "PUT", admin: true, rawBody: body,
++  });
++  assert.equal(published.status, 201);
++  assert.equal(published.body.key, "updates/beta/manifest.json");
++  assert.equal(published.body.channel, "beta");
++  assert.equal(published.body.version, "2.0.0");
++
++  const state = JSON.parse(await env.AETHERIS_KV.get("update:channel:beta"));
++  assert.equal(state.version, "2.0.0");
++  assert.equal(state.build, "20");
++  assert.equal(state.manifestKey, "updates/beta/manifest.json");
++
++  const releases = env.IDENTITY_REPOSITORY.rows("update_releases");
++  assert.equal(releases.length, 1);
++  assert.equal(releases[0].channel, "beta");
++  assert.equal(releases[0].sha256, "a".repeat(64));
++
++  const checked = await call(
++    env,
++    "/v2/updates/check?channel=beta&currentVersion=1.0.0&build=9",
++    { token },
++  );
++  assert.equal(checked.status, 200);
++  assert.equal(checked.body.updateAvailable, true);
++  assert.equal(checked.body.manifest.build, "20");
++
++  const invalid = await call(env, "/v1/admin/updates/beta/manifest.json", {
++    method: "PUT",
++    admin: true,
++    rawBody: JSON.stringify({ version: "2.1.0", file: "Aetheris-2.1.0.zip" }),
++  });
++  assert.equal(invalid.status, 400);
++  assert.equal(invalid.body.error.code, "invalid_update_manifest");
++
++  const traversal = await call(env, "/v1/admin/updates/beta/..%2Fmanifest.json", {
++    method: "PUT", admin: true, rawBody: body,
++  });
++  assert.equal(traversal.status, 400);
++});
+diff --git a/Cloudflare/wrangler.jsonc b/Cloudflare/wrangler.jsonc
+index 92b72b1..ec610fa 100644
+--- a/Cloudflare/wrangler.jsonc
++++ b/Cloudflare/wrangler.jsonc
+@@ -34,5 +34,11 @@
+       "database_id": "REPLACE_WITH_AETHERIS_D1_DATABASE_ID",
+       "migrations_dir": "migrations"
+     }
++  ],
++  "r2_buckets": [
++    {
++      "binding": "AETHERIS_RELEASES",
++      "bucket_name": "aetheris-releases"
++    }
+   ]
+ }
+diff --git a/Sources/ResearchOS/App/CodexWorkspaceView.swift b/Sources/ResearchOS/App/CodexWorkspaceView.swift
+index 5809965..83cc5fa 100644
+--- a/Sources/ResearchOS/App/CodexWorkspaceView.swift
++++ b/Sources/ResearchOS/App/CodexWorkspaceView.swift
+@@ -44,7 +44,7 @@ struct CodexWorkspaceView: View {
+     @State var artifactPreview: MissionArtifactPreviewRequest?
+     @State var runtime: AgentRuntime?
+     @State var workflowExecution: WorkflowExecutionViewModel?
+-    @State var updateManager = AppUpdateManager()
++    @State var updateManager = AppUpdateManager.makeDefault()
+     @State var cloudAccount = CloudSessionCoordinator.shared
+     @State var missionStore: MissionStore?
+     @State var paperStore: PaperStore?
+@@ -975,7 +975,11 @@ struct CodexWorkspaceView: View {
+     }
+ 
+     private func initialize() {
+-        Task { await cloudAccount.restore() }
++        Task {
++            // 先恢复云端会话，自动更新检查才能使用账号通道；未登录时仍会自然降级。
++            await cloudAccount.restore()
++            await updateManager.checkAutomaticallyIfNeeded()
++        }
+         agentStore.syncCloudModels(CloudModelDescriptor.builtIn)
+         let trialProfile = agentStore.ensureCloudTrialProfile()
+         if agentStore.selectedProfile == nil {
+@@ -1014,7 +1018,6 @@ struct CodexWorkspaceView: View {
+         if runtime == nil {
+             runtime = AgentRuntime(store: store, agentStore: agentStore, runHistory: runHistory)
+             runHistory.markInterruptedRuns()
+-            Task { await updateManager.checkAutomaticallyIfNeeded() }
+         }
+         runtime?.approvalMode = approvalMode
+         if workflowExecution == nil {
+diff --git a/Sources/ResearchOS/App/LabCrewSettingsView.swift b/Sources/ResearchOS/App/LabCrewSettingsView.swift
+index d77d767..01d8cdd 100644
+--- a/Sources/ResearchOS/App/LabCrewSettingsView.swift
++++ b/Sources/ResearchOS/App/LabCrewSettingsView.swift
+@@ -57,7 +57,7 @@ struct AetherisSettingsView: View {
+     ) {
+         _section = State(initialValue: section)
+         _selectedProjectID = State(initialValue: selectedProjectID)
+-        _updateManager = State(initialValue: updateManager ?? AppUpdateManager())
++        _updateManager = State(initialValue: updateManager ?? AppUpdateManager.makeDefault())
+         _cloudAccount = State(initialValue: cloudAccount ?? CloudSessionCoordinator.shared)
+     }
+ 
+diff --git a/Sources/ResearchOS/App/SettingsGenericPages.swift b/Sources/ResearchOS/App/SettingsGenericPages.swift
+index ac985e1..a3d0175 100644
+--- a/Sources/ResearchOS/App/SettingsGenericPages.swift
++++ b/Sources/ResearchOS/App/SettingsGenericPages.swift
+@@ -591,8 +591,8 @@ struct SettingsAboutPage: View {
+                 SettingsRow(icon: "atom", title: "Aetheris", detail: "版本 \(updateManager.currentVersion) · 本地工作区版") {
+                     SettingsCopyButton(text: updateManager.currentVersion, title: "复制版本")
+                 }
+-                SettingsRow(icon: "checkmark.seal", title: "更新通道", detail: AppUpdateManager.isReleasePaused ? "内测期暂停公开发布，不启用公开自动更新。" : "正式通道保留 SHA-256 与签名校验。") {
+-                    Text(AppUpdateManager.isReleasePaused ? "内测" : "正式").font(.system(size: 10)).foregroundStyle(CodexTheme.secondary)
++                SettingsRow(icon: "checkmark.seal", title: "更新通道", detail: AppUpdateManager.isReleasePaused ? "内测期暂停公开发布，不启用公开自动更新。" : "\(updateManager.channel) 通道：登录后走账号鉴权清单，未登录退回公开清单；两者都强制校验 SHA-256 与签名。") {
++                    Text(AppUpdateManager.isReleasePaused ? "内测" : updateManager.channel).font(.system(size: 10)).foregroundStyle(CodexTheme.secondary)
+                 }
+                 SettingsRow(icon: "arrow.triangle.2.circlepath", title: "自动检查", detail: "正式发布后可自动检查；当前发布暂停时禁用。") {
+                     Toggle("", isOn: $updateManager.automaticallyChecks)
+@@ -647,7 +647,9 @@ struct SettingsAboutPage: View {
+         case .available(let manifest): "发现新版本 \(manifest.version)（build \(manifest.build)）。"
+         case .downloading(let progress): "正在下载 \(Int(progress * 100))%"
+         case .ready(_, let manifest): "版本 \(manifest.version) 已下载并通过校验。"
+-        case .upToDate: "当前已是更新清单中的最新版本。"
++        case .upToDate: updateManager.lastCheckUsedAccountChannel
++            ? "当前已是账号通道中的最新版本。"
++            : "当前已是公开清单中的最新版本（未登录或账号通道不可用）。"
+         case .failed(let message): message
+         }
+     }
+diff --git a/Sources/ResearchOS/Services/AppUpdateManager.swift b/Sources/ResearchOS/Services/AppUpdateManager.swift
+index 55e6df0..4c3f3d8 100644
+--- a/Sources/ResearchOS/Services/AppUpdateManager.swift
++++ b/Sources/ResearchOS/Services/AppUpdateManager.swift
+@@ -191,10 +191,19 @@ final class AppUpdateManager {
+     var downloadProgress: Double = 0
+     /// 静默检查是否发现了新版本（用于全局提示条；手动检查不依赖它）。
+     var silentUpdateAvailable = false
++    /// 最近一次检查是否走了登录账号通道；未登录或账号通道不可用时退回公开清单。
++    private(set) var lastCheckUsedAccountChannel = false
+     var currentVersion: String {
+         bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+     }
++    var currentBuildNumber: String {
++        bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
++    }
+     var allowsCustomFeed: Bool { configuration.allowsCustomFeed }
++    /// Info.plist 中的原始通道（stable/beta/dev）。
++    let channel: String
++    /// 服务端 /v2/updates/check 只接受 stable/beta；dev 构建按 beta 预发布通道处理。
++    var apiChannel: String { channel == "stable" ? "stable" : "beta" }
+ 
+     private var customFeedURLString: String
+     private let officialFeedURLString: String
+@@ -204,6 +213,9 @@ final class AppUpdateManager {
+     private let defaults: UserDefaults
+     private let configuration: AppUpdateConfiguration
+     private let downloadLimit: Int64
++    private let updateAPIBaseURL: URL?
++    private let accountTokenProvider: (@MainActor () async -> String?)?
++    private var authenticatedDownloadBaseURL: URL?
+ 
+     static let autoCheckKey = "LabCrewAutoCheckUpdates"
+     static let lastCheckKey = "LabCrewLastUpdateCheck"
+@@ -254,7 +266,9 @@ final class AppUpdateManager {
+         releasePaused: Bool? = nil,
+         configuration: AppUpdateConfiguration = AppUpdateConfiguration(),
+         allowsCustomFeed: Bool? = nil,
+-        maximumDownloadBytes: Int64? = nil
++        maximumDownloadBytes: Int64? = nil,
++        updateAPIBaseURL: URL? = nil,
++        accountTokenProvider: (@MainActor () async -> String?)? = nil
+     ) {
+         var resolvedConfiguration = configuration
+         if let allowsCustomFeed {
+@@ -275,7 +289,13 @@ final class AppUpdateManager {
+         let safeChannel = channel.range(of: #"^[A-Za-z0-9_-]{1,32}$"#, options: .regularExpression) != nil
+             ? channel
+             : "stable"
++        self.channel = safeChannel
+         officialFeedURLString = "https://\(Self.officialUpdateHost)/\(safeChannel)/manifest.json"
++        // Release 始终锁定官方云端 origin；Debug 可指向本地 Worker 做联调。
++        self.updateAPIBaseURL = updateAPIBaseURL.flatMap {
++            try? ConnectionPolicy.validateCloudBaseURL($0.absoluteString)
++        }
++        self.accountTokenProvider = accountTokenProvider
+ 
+         if resolvedConfiguration.allowsCustomFeed {
+             let bundledFeed = bundle.object(forInfoDictionaryKey: "LabCrewUpdateFeedURL") as? String
+@@ -311,6 +331,17 @@ final class AppUpdateManager {
+         }
+     }
+ 
++    /// 生产入口：已登录时使用账号鉴权的 stable/beta 通道检查，未登录时自动
++    /// 退回公开清单。测试与无账号场景仍可直接使用 `AppUpdateManager()`。
++    static func makeDefault() -> AppUpdateManager {
++        AppUpdateManager(
++            updateAPIBaseURL: ConnectionPolicy.officialCloudURL,
++            accountTokenProvider: {
++                try? await CloudSessionCoordinator.shared.validAccessToken()
++            }
++        )
++    }
++
+     private static func sanitizedUpdateSession(from session: URLSession?) -> URLSession {
+         guard let session else { return dedicatedUpdateSession }
+         let configuration = (session.configuration.copy() as? URLSessionConfiguration)
+@@ -406,6 +437,89 @@ final class AppUpdateManager {
+             defaults.set(feedURLString, forKey: Self.feedURLKey)
+         }
+         if !silent { state = .checking }
++
++        if await performAuthenticatedCheck(silent: silent) { return }
++        await performPublicFeedCheck(feedURL: feedURL, silent: silent)
++    }
++
++    /// 登录后优先走带账号鉴权的通道检查；未登录、令牌失效或端点不可用时
++    /// 返回 false，由调用方退回公开清单（签名与版本校验完全一致）。
++    private func performAuthenticatedCheck(silent: Bool) async -> Bool {
++        guard let baseURL = updateAPIBaseURL,
++              let tokenProvider = accountTokenProvider,
++              let token = await tokenProvider(),
++              !token.isEmpty,
++              var components = URLComponents(
++                url: baseURL.appendingPathComponent("v2/updates/check"),
++                resolvingAgainstBaseURL: false
++              ) else {
++            return false
++        }
++        components.queryItems = [
++            URLQueryItem(name: "channel", value: apiChannel),
++            URLQueryItem(name: "currentVersion", value: currentVersion),
++            URLQueryItem(name: "build", value: currentBuildNumber),
++        ]
++        guard let endpoint = components.url,
++              let apiOrigin = try? ConnectionPolicy.origin(from: baseURL),
++              (try? ConnectionPolicy.origin(from: endpoint)) == apiOrigin,
++              let bearer = Self.credentialValue(token) else {
++            return false
++        }
++
++        do {
++            var request = URLRequest(url: endpoint)
++            request.httpMethod = "GET"
++            request.timeoutInterval = 20
++            request.httpShouldHandleCookies = false
++            request.cachePolicy = .reloadIgnoringLocalCacheData
++            request.setValue("application/json", forHTTPHeaderField: "Accept")
++            request.setValue("Aetheris/0.7.0 (macOS)", forHTTPHeaderField: "User-Agent")
++            request.setValue(bearer, forHTTPHeaderField: "Authorization")
++            let data = try await fetchManifestData(request: request, requireAPIOrigin: true)
++            let response = try JSONDecoder().decode(AppUpdateCheckResponse.self, from: data)
++            authenticatedDownloadBaseURL = nil
++            lastCheckUsedAccountChannel = true
++            guard let manifest = response.manifest else {
++                // 通道尚未发布任何清单时，继续尝试公开清单，避免 dev/beta
++                // 构建因账号通道为空而完全看不到更新。
++                guard response.latestVersion != nil else {
++                    lastCheckUsedAccountChannel = false
++                    return false
++                }
++                lastSuccessfulCheck = Date()
++                silentUpdateAvailable = false
++                state = .upToDate
++                return true
++            }
++            try Self.validateManifest(manifest)
++            // 账号通道只负责选择清单，签名/校验和/大小/降级判断仍在本地执行。
++            try verifySignature(manifest)
++            authenticatedDownloadBaseURL = baseURL
++            lastSuccessfulCheck = Date()
++            if isNewer(manifest) {
++                if silent && isSkipped(manifest) {
++                    silentUpdateAvailable = false
++                    state = .idle
++                    return true
++                }
++                silentUpdateAvailable = silent
++                state = .available(manifest)
++            } else {
++                silentUpdateAvailable = false
++                state = .upToDate
++            }
++            return true
++        } catch {
++            authenticatedDownloadBaseURL = nil
++            lastCheckUsedAccountChannel = false
++            return false
++        }
++    }
++
++    private func performPublicFeedCheck(feedURL: URL, silent: Bool) async {
++        authenticatedDownloadBaseURL = nil
++        lastCheckUsedAccountChannel = false
+         do {
+             let data = try await fetchManifest(from: feedURL)
+             let manifest = try JSONDecoder().decode(AppReleaseManifest.self, from: data)
+@@ -455,9 +569,9 @@ final class AppUpdateManager {
+             state = .failed(AppUpdateError.downloadTooLarge.localizedDescription)
+             return
+         }
+-        guard let feedURL = try? resolvedFeedURL(),
+-              let fileURL = URL(string: manifest.file, relativeTo: feedURL.deletingLastPathComponent())?.standardized,
+-              Self.isAllowedUpdateURL(fileURL, allowLoopbackHTTP: allowsCustomFeed) else {
++        guard let target = await downloadTarget(for: manifest),
++              Self.isAllowedUpdateURL(target.url, allowLoopbackHTTP: allowsCustomFeed),
++              !target.requiresAPIOrigin || isValidAPIUpdateURL(target.url) else {
+             state = .failed(AppUpdateError.invalidFeed.localizedDescription)
+             return
+         }
+@@ -468,14 +582,18 @@ final class AppUpdateManager {
+             .appendingPathComponent("Aetheris-download-\(UUID().uuidString).zip")
+         var keepTemporaryFile = false
+         do {
+-            var request = URLRequest(url: fileURL)
++            var request = URLRequest(url: target.url)
+             request.httpShouldHandleCookies = false
+             request.cachePolicy = .reloadIgnoringLocalCacheData
++            if let authorization = target.authorization {
++                request.setValue(authorization, forHTTPHeaderField: "Authorization")
++            }
+             let delegate = UpdateRedirectDelegate(allowCrossOrigin: true, allowLoopbackHTTP: allowsCustomFeed)
+             let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                   let finalURL = response.url ?? request.url,
+-                  Self.isAllowedUpdateURL(finalURL, allowLoopbackHTTP: allowsCustomFeed) else {
++                  Self.isAllowedUpdateURL(finalURL, allowLoopbackHTTP: allowsCustomFeed),
++                  !target.requiresAPIOrigin || isValidAPIUpdateURL(finalURL) else {
+                 throw AppUpdateError.invalidFeed
+             }
+ 
+@@ -698,11 +816,16 @@ final class AppUpdateManager {
+         var request = URLRequest(url: url)
+         request.httpShouldHandleCookies = false
+         request.cachePolicy = .reloadIgnoringLocalCacheData
++        return try await fetchManifestData(request: request, requireAPIOrigin: false)
++    }
++
++    private func fetchManifestData(request: URLRequest, requireAPIOrigin: Bool) async throws -> Data {
+         let delegate = UpdateRedirectDelegate(allowCrossOrigin: false, allowLoopbackHTTP: allowsCustomFeed)
+         let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+               let finalURL = response.url ?? request.url,
+-              Self.isAllowedUpdateURL(finalURL, allowLoopbackHTTP: allowsCustomFeed) else {
++              Self.isAllowedUpdateURL(finalURL, allowLoopbackHTTP: allowsCustomFeed),
++              !requireAPIOrigin || isValidAPIUpdateURL(finalURL) else {
+             throw AppUpdateError.invalidFeed
+         }
+         if http.expectedContentLength > Self.maximumManifestBytes {
+@@ -721,6 +844,44 @@ final class AppUpdateManager {
+         return data
+     }
+ 
++    /// 账号通道检查成功后，下载走 `/v2/updates/download/<channel>/<file>` 并携带
++    /// Bearer；否则退回公开清单所在目录的相对地址，不附加任何凭证。
++    private func downloadTarget(for manifest: AppReleaseManifest) async -> DownloadTarget? {
++        if let baseURL = authenticatedDownloadBaseURL,
++           let tokenProvider = accountTokenProvider,
++           let token = await tokenProvider(),
++           !token.isEmpty,
++           let bearer = Self.credentialValue(token),
++           var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) {
++            let basePath = components.path.hasSuffix("/")
++                ? String(components.path.dropLast())
++                : components.path
++            components.path = "\(basePath)/v2/updates/download/\(apiChannel)/\(manifest.file)"
++            if let url = components.url {
++                return DownloadTarget(url: url, authorization: bearer, requiresAPIOrigin: true)
++            }
++        }
++        guard let feedURL = try? resolvedFeedURL(),
++              let fileURL = URL(string: manifest.file, relativeTo: feedURL.deletingLastPathComponent())?.standardized else {
++            return nil
++        }
++        return DownloadTarget(url: fileURL, authorization: nil, requiresAPIOrigin: false)
++    }
++
++    private func isValidAPIUpdateURL(_ url: URL) -> Bool {
++        guard let baseURL = updateAPIBaseURL,
++              let expected = try? ConnectionPolicy.origin(from: baseURL),
++              let actual = try? ConnectionPolicy.origin(from: url) else {
++            return false
++        }
++        return expected == actual
++    }
++
++    private nonisolated static func credentialValue(_ token: String) -> String? {
++        guard (try? ConnectionPolicy.validateCredentialHeaderValue(token)) != nil else { return nil }
++        return "Bearer \(token)"
++    }
++
+     private func resolvedFeedURL() throws -> URL {
+         let raw = allowsCustomFeed ? feedURLString : officialFeedURLString
+         guard let url = URL(string: raw),
+@@ -888,6 +1049,20 @@ final class AppUpdateManager {
+     }
+ }
+ 
++private struct DownloadTarget {
++    let url: URL
++    let authorization: String?
++    let requiresAPIOrigin: Bool
++}
++
++private struct AppUpdateCheckResponse: Decodable {
++    let updateAvailable: Bool
++    let channel: String?
++    let latestVersion: String?
++    let latestBuild: String?
++    let manifest: AppReleaseManifest?
++}
++
+ private final class UpdateRedirectDelegate: NSObject, URLSessionTaskDelegate {
+     private let allowCrossOrigin: Bool
+     private let allowLoopbackHTTP: Bool
+diff --git a/Tests/ResearchOSTests/AppUpdateManagerTests.swift b/Tests/ResearchOSTests/AppUpdateManagerTests.swift
+index 7d7b3db..7ab1dd2 100644
+--- a/Tests/ResearchOSTests/AppUpdateManagerTests.swift
++++ b/Tests/ResearchOSTests/AppUpdateManagerTests.swift
+@@ -472,12 +472,267 @@ final class AppUpdateManagerTests: XCTestCase {
+         try? FileManager.default.removeItem(at: support)
+     }
+ 
++    func testAuthenticatedCheckSendsBearerAndUsesAccountChannel() async throws {
++        let signingKey = Curve25519.Signing.PrivateKey()
++        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
++        let bundle = try makeVersionBundle(version: "1.0.0", build: "3")
++        let token = "at_\(String(repeating: "a", count: 43))"
++        let manager = makeManager(
++            signer: signer,
++            bundle: bundle,
++            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
++            tokenProvider: { token }
++        )
++        var captured: URLRequest?
++        UpdateMockURLProtocol.handler = { request in
++            captured = request
++            let manifest = try self.signedManifest(version: "1.1.0", build: "4", key: signingKey)
++            return try Self.jsonResponse(request, UpdateCheckEnvelope(
++                updateAvailable: true,
++                channel: "stable",
++                latestVersion: "1.1.0",
++                latestBuild: "4",
++                manifest: manifest
++            ))
++        }
++
++        await manager.checkForUpdates()
++        guard case .available(let available) = manager.state else {
++            return XCTFail("authenticated channel should offer 1.1.0, actual \(manager.state)")
++        }
++        XCTAssertEqual(available.build, "4")
++        XCTAssertTrue(manager.lastCheckUsedAccountChannel)
++        XCTAssertEqual(captured?.value(forHTTPHeaderField: "Authorization"), "Bearer \(token)")
++        let components = try XCTUnwrap(URLComponents(url: try XCTUnwrap(captured?.url), resolvingAgainstBaseURL: false))
++        XCTAssertEqual(components.path, "/v2/updates/check")
++        XCTAssertEqual(components.queryItems?.first { $0.name == "channel" }?.value, "stable")
++        XCTAssertEqual(components.queryItems?.first { $0.name == "currentVersion" }?.value, "1.0.0")
++        XCTAssertEqual(components.queryItems?.first { $0.name == "build" }?.value, "3")
++    }
++
++    func testBetaChannelMapsToAuthenticatedBetaCheck() async throws {
++        let signingKey = Curve25519.Signing.PrivateKey()
++        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
++        let bundle = try makeVersionBundle(version: "1.0.0", build: "3", channel: "beta")
++        let manager = makeManager(
++            signer: signer,
++            bundle: bundle,
++            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
++            tokenProvider: { "at_\(String(repeating: "b", count: 43))" }
++        )
++        var requestedChannel: String?
++        UpdateMockURLProtocol.handler = { request in
++            let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
++            requestedChannel = components?.queryItems?.first { $0.name == "channel" }?.value
++            let manifest = try self.signedManifest(version: "2.0.0", build: "20", key: signingKey)
++            return try Self.jsonResponse(request, UpdateCheckEnvelope(
++                updateAvailable: true,
++                channel: "beta",
++                latestVersion: "2.0.0",
++                latestBuild: "20",
++                manifest: manifest
++            ))
++        }
++
++        await manager.checkForUpdates()
++        XCTAssertEqual(manager.channel, "beta")
++        XCTAssertEqual(requestedChannel, "beta")
++        guard case .available = manager.state else {
++            return XCTFail("beta channel should offer 2.0.0, actual \(manager.state)")
++        }
++    }
++
++    func testSignedOutFallsBackToPublicFeed() async throws {
++        let signingKey = Curve25519.Signing.PrivateKey()
++        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
++        let bundle = try makeVersionBundle(version: "1.0.0", build: "3")
++        let manager = makeManager(
++            signer: signer,
++            bundle: bundle,
++            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
++            tokenProvider: { nil }
++        )
++        var requestedURL: URL?
++        UpdateMockURLProtocol.handler = { request in
++            requestedURL = request.url
++            let manifest = try self.signedManifest(version: "1.1.0", build: "4", key: signingKey)
++            return try Self.response(request, manifest)
++        }
++
++        await manager.checkForUpdates()
++        XCTAssertFalse(manager.lastCheckUsedAccountChannel)
++        XCTAssertEqual(requestedURL?.host, AppUpdateManager.officialUpdateHost)
++        XCTAssertNil(UpdateMockURLProtocol.lastRequest?.value(forHTTPHeaderField: "Authorization"))
++        guard case .available = manager.state else {
++            return XCTFail("public signed manifest should still be accepted")
++        }
++    }
++
++    func testEmptyAccountChannelFallsBackToPublicFeed() async throws {
++        let signingKey = Curve25519.Signing.PrivateKey()
++        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
++        let bundle = try makeVersionBundle(version: "1.0.0", build: "3", channel: "dev")
++        let manager = makeManager(
++            signer: signer,
++            bundle: bundle,
++            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
++            tokenProvider: { "at_\(String(repeating: "f", count: 43))" }
++        )
++        var paths: [String] = []
++        UpdateMockURLProtocol.handler = { request in
++            let path = request.url?.path ?? ""
++            paths.append(path)
++            if path == "/v2/updates/check" {
++                return try Self.jsonResponse(request, EmptyUpdateCheckEnvelope(
++                    updateAvailable: false,
++                    channel: "beta",
++                    latestVersion: nil,
++                    latestBuild: nil,
++                    manifest: nil
++                ))
++            }
++            let manifest = try self.signedManifest(version: "1.1.0", build: "4", key: signingKey)
++            return try Self.response(request, manifest)
++        }
++
++        await manager.checkForUpdates()
++        XCTAssertEqual(paths, ["/v2/updates/check", "/dev/manifest.json"])
++        XCTAssertFalse(manager.lastCheckUsedAccountChannel)
++        guard case .available = manager.state else {
++            return XCTFail("empty account channel should fall back to the public dev feed")
++        }
++    }
++
++    func testAuthenticatedEndpointFailureFallsBackToPublicFeed() async throws {
++        let signingKey = Curve25519.Signing.PrivateKey()
++        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
++        let bundle = try makeVersionBundle(version: "1.0.0", build: "3")
++        let manager = makeManager(
++            signer: signer,
++            bundle: bundle,
++            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
++            tokenProvider: { "at_\(String(repeating: "c", count: 43))" }
++        )
++        var paths: [String] = []
++        UpdateMockURLProtocol.handler = { request in
++            let path = request.url?.path ?? ""
++            paths.append(path)
++            if path == "/v2/updates/check" {
++                let response = HTTPURLResponse(
++                    url: request.url!, statusCode: 503, httpVersion: "HTTP/1.1",
++                    headerFields: ["Content-Type": "application/json"]
++                )!
++                return (response, Data(#"{"error":{"code":"temporarily_unavailable"}}"#.utf8))
++            }
++            let manifest = try self.signedManifest(version: "1.1.0", build: "4", key: signingKey)
++            return try Self.response(request, manifest)
++        }
++
++        await manager.checkForUpdates()
++        XCTAssertEqual(paths, ["/v2/updates/check", "/stable/manifest.json"])
++        XCTAssertFalse(manager.lastCheckUsedAccountChannel)
++        guard case .available = manager.state else {
++            return XCTFail("fallback public feed should still offer 1.1.0")
++        }
++    }
++
++    func testAuthenticatedManifestStillRequiresValidSignature() async throws {
++        let signingKey = Curve25519.Signing.PrivateKey()
++        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
++        let bundle = try makeVersionBundle(version: "1.0.0", build: "3")
++        let manager = makeManager(
++            signer: signer,
++            bundle: bundle,
++            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
++            tokenProvider: { "at_\(String(repeating: "d", count: 43))" }
++        )
++        UpdateMockURLProtocol.handler = { request in
++            if request.url?.path == "/v2/updates/check" {
++                let tampered = self.makeManifest(version: "9.9.9", build: "99", signature: "invalid")
++                return try Self.jsonResponse(request, UpdateCheckEnvelope(
++                    updateAvailable: true,
++                    channel: "stable",
++                    latestVersion: "9.9.9",
++                    latestBuild: "99",
++                    manifest: tampered
++                ))
++            }
++            let tampered = self.makeManifest(version: "9.9.9", build: "99", signature: "invalid")
++            return try Self.response(request, tampered)
++        }
++
++        await manager.checkForUpdates()
++        guard case .failed(let message) = manager.state else {
++            return XCTFail("invalid signature must not be trusted, actual \(manager.state)")
++        }
++        XCTAssertTrue(message.contains("签名"))
++    }
++
++    func testAuthenticatedDownloadSendsBearerAndKeepsChecksumVerification() async throws {
++        let signingKey = Curve25519.Signing.PrivateKey()
++        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
++        let bundle = try makeVersionBundle(version: "1.0.0", build: "3")
++        let token = "at_\(String(repeating: "e", count: 43))"
++        let support = FileManager.default.temporaryDirectory
++            .appendingPathComponent("update-auth-support-\(UUID().uuidString)", isDirectory: true)
++        let configuration = AppUpdateConfiguration(
++            allowsCustomFeed: true, applicationSupportDirectory: support
++        )
++        let manager = makeManager(
++            signer: signer,
++            bundle: bundle,
++            configuration: configuration,
++            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
++            tokenProvider: { token }
++        )
++        let payload = Data("authenticated update payload".utf8)
++        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
++        let manifest = try signedManifest(
++            version: "1.1.0", build: "4", key: signingKey, size: payload.count, sha256: digest
++        )
++        var downloadRequest: URLRequest?
++        UpdateMockURLProtocol.handler = { request in
++            if request.url?.path == "/v2/updates/check" {
++                return try Self.jsonResponse(request, UpdateCheckEnvelope(
++                    updateAvailable: true,
++                    channel: "stable",
++                    latestVersion: "1.1.0",
++                    latestBuild: "4",
++                    manifest: manifest
++                ))
++            }
++            downloadRequest = request
++            let response = HTTPURLResponse(
++                url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
++                headerFields: ["Content-Length": String(payload.count)]
++            )!
++            return (response, payload)
++        }
++
++        await manager.checkForUpdates()
++        guard case .available = manager.state else {
++            return XCTFail("authenticated check should offer the update")
++        }
++        await manager.downloadAndVerify(manifest)
++        guard case .ready = manager.state else {
++            return XCTFail("authenticated download should verify, actual \(manager.state)")
++        }
++        XCTAssertEqual(downloadRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer \(token)")
++        let components = try XCTUnwrap(URLComponents(
++            url: try XCTUnwrap(downloadRequest?.url), resolvingAgainstBaseURL: false
++        ))
++        XCTAssertEqual(components.path, "/v2/updates/download/stable/\(manifest.file)")
++        try? FileManager.default.removeItem(at: support)
++    }
++
+     private func makeManager(
+         signer: AppReleaseSigner,
+         bundle: Bundle,
+         defaults: UserDefaults? = nil,
+         configuration: AppUpdateConfiguration = AppUpdateConfiguration(allowsCustomFeed: true),
+-        additionalHeaders: [AnyHashable: Any]? = nil
++        additionalHeaders: [AnyHashable: Any]? = nil,
++        updateAPIBaseURL: URL? = nil,
++        tokenProvider: (@MainActor () async -> String?)? = nil
+     ) -> AppUpdateManager {
+         let protocolClass = UpdateMockURLProtocol.self
+         let sessionConfiguration = URLSessionConfiguration.ephemeral
+@@ -491,7 +746,9 @@ final class AppUpdateManagerTests: XCTestCase {
+             bundle: bundle,
+             defaults: actualDefaults,
+             releasePaused: false,
+-            configuration: configuration
++            configuration: configuration,
++            updateAPIBaseURL: updateAPIBaseURL,
++            accountTokenProvider: tokenProvider
+         )
+     }
+ 
+@@ -568,16 +825,17 @@ final class AppUpdateManagerTests: XCTestCase {
+         )
+     }
+ 
+-    private func makeVersionBundle(version: String, build: String) throws -> Bundle {
++    private func makeVersionBundle(version: String, build: String, channel: String? = nil) throws -> Bundle {
+         let directory = FileManager.default.temporaryDirectory
+             .appendingPathComponent("LabCrew-version-bundle-\(UUID().uuidString)", isDirectory: true)
+         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+         let plist = directory.appendingPathComponent("Info.plist")
+-        let values: [String: Any] = [
++        var values: [String: Any] = [
+             "CFBundleShortVersionString": version,
+             "CFBundleVersion": build,
+             "CFBundleIdentifier": "local.aetheris.desktop.dev",
+         ]
++        if let channel { values["AetherisUpdateChannel"] = channel }
+         let data = try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0)
+         try data.write(to: plist)
+         return try XCTUnwrap(Bundle(url: directory))
+@@ -590,7 +848,11 @@ final class AppUpdateManagerTests: XCTestCase {
+     }
+ 
+     private static func response(_ request: URLRequest, _ manifest: AppReleaseManifest) throws -> (HTTPURLResponse, Data) {
+-        let data = try JSONEncoder().encode(manifest)
++        try jsonResponse(request, manifest)
++    }
++
++    private static func jsonResponse<T: Encodable>(_ request: URLRequest, _ value: T) throws -> (HTTPURLResponse, Data) {
++        let data = try JSONEncoder().encode(value)
+         let response = HTTPURLResponse(
+             url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+             headerFields: ["Content-Type": "application/json", "Content-Length": String(data.count)]
+@@ -599,18 +861,42 @@ final class AppUpdateManagerTests: XCTestCase {
+     }
+ }
+ 
++private struct UpdateCheckEnvelope: Encodable {
++    let updateAvailable: Bool
++    let channel: String
++    let latestVersion: String
++    let latestBuild: String
++    let manifest: AppReleaseManifest
++}
++
++private struct EmptyUpdateCheckEnvelope: Encodable {
++    let updateAvailable: Bool
++    let channel: String
++    let latestVersion: String?
++    let latestBuild: String?
++    let manifest: AppReleaseManifest?
++}
++
+ private final class UpdateMockURLProtocol: URLProtocol {
+     private static let lock = NSLock()
+     private static var _handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
++    private static var _lastRequest: URLRequest?
+ 
+     static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))? {
+         get { lock.lock(); defer { lock.unlock() }; return _handler }
+         set { lock.lock(); _handler = newValue; lock.unlock() }
+     }
+ 
++    static var lastRequest: URLRequest? {
++        lock.lock()
++        defer { lock.unlock() }
++        return _lastRequest
++    }
++
+     static func reset() {
+         lock.lock()
+         _handler = nil
++        _lastRequest = nil
+         lock.unlock()
+     }
+ 
+@@ -618,6 +904,9 @@ private final class UpdateMockURLProtocol: URLProtocol {
+     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+ 
+     override func startLoading() {
++        Self.lock.lock()
++        Self._lastRequest = request
++        Self.lock.unlock()
+         guard let handler = Self.handler else {
+             client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+             return
+-- 
+2.47.3
+
