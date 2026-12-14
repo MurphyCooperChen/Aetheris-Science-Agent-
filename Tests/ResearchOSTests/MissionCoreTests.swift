@@ -142,8 +142,22 @@ final class MissionPlannerTests: XCTestCase {
         XCTAssertTrue(issues.isEmpty, issues.map(\.message).joined(separator: "；"))
     }
 
-    func testResearchModeDoesNotTurnSimpleChatIntoMission() {
-        XCTAssertFalse(ResearchMissionTrigger.shouldStart(
+    func testMissionStartDefaultsLeaveHighRiskAuthorizationOff() {
+        let manual = MissionStartDefaults.authorization(approvalMode: "manual")
+        XCTAssertFalse(manual.writeNotes)
+        XCTAssertFalse(manual.existingDataAnalysis)
+        XCTAssertFalse(manual.executeCode, "代码执行不得在新建任务时默认开启")
+        XCTAssertFalse(manual.networkForCode)
+        XCTAssertFalse(manual.installPackages)
+
+        let automatic = MissionStartDefaults.authorization(approvalMode: "automatic")
+        XCTAssertTrue(automatic.writeNotes)
+        XCTAssertTrue(automatic.existingDataAnalysis)
+        XCTAssertFalse(automatic.executeCode)
+        XCTAssertFalse(automatic.networkForCode)
+    }
+
+    func testResearchModeDoesNotTurnSimpleChatIntoMission() {        XCTAssertFalse(ResearchMissionTrigger.shouldStart(
             mode: "chat", text: "调研一下阿司匹林的合成路线",
             messageCount: 0, hasMission: false, hasResources: false
         ))

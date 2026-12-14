@@ -37,6 +37,17 @@ final class PaperStoreTests: XCTestCase {
         XCTAssertNotNil(try reopened.directory(for: loaded))
     }
 
+    func testCreateSwitchesSelectedPaperForWorkspace() throws {
+        let root = makeRoot()
+        let store = PaperStore(storageDirectory: root)
+        let first = try XCTUnwrap(store.create(title: "第一篇", researchType: .experiment))
+        XCTAssertEqual(store.selectedPaperID, first.id)
+        let second = try XCTUnwrap(store.create(title: "第二篇", researchType: .theory))
+        XCTAssertNotEqual(first.id, second.id)
+        XCTAssertEqual(store.selectedPaperID, second.id, "新建论文后工作区应指向最新论文")
+        XCTAssertEqual(store.paper(id: store.selectedPaperID)?.title, "第二篇")
+    }
+
     func testMissingPaperFileDoesNotCreatePaperOrManuscript() {
         let root = makeRoot()
         let store = PaperStore(storageDirectory: root)

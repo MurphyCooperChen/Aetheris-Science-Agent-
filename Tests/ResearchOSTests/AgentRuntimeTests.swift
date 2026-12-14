@@ -4,6 +4,13 @@ import PDFKit
 
 @MainActor
 final class AgentRuntimeTests: XCTestCase {
+    func testComposerSubmissionKeepsDraftWhileRunning() {
+        XCTAssertFalse(ComposerSubmissionPolicy.canSubmit(prompt: "继续分析这组数据", isRunning: true),
+                       "运行中或待审批时不得提交，输入框草稿必须保留")
+        XCTAssertTrue(ComposerSubmissionPolicy.canSubmit(prompt: "继续分析这组数据", isRunning: false))
+        XCTAssertFalse(ComposerSubmissionPolicy.canSubmit(prompt: "   \n", isRunning: false))
+    }
+
     func testToolLoopApprovesNoteAndPersistsArtifact() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

@@ -134,6 +134,16 @@ struct MissionAuthorization: Codable, Equatable {
     var networkForCode = false
 }
 
+/// 新建任务时的默认授权：高风险能力（代码、联网、安装依赖）必须由用户在确认页主动开启。
+enum MissionStartDefaults {
+    static func authorization(approvalMode: String) -> MissionAuthorization {
+        var authorization = MissionAuthorization()
+        authorization.writeNotes = approvalMode != "manual"
+        authorization.existingDataAnalysis = approvalMode != "manual"
+        return authorization
+    }
+}
+
 enum MissionDeliverable: String, Codable, CaseIterable, Identifiable {
     case report
     case website

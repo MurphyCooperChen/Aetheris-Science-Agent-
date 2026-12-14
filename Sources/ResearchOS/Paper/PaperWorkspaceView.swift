@@ -2,7 +2,7 @@ import SwiftUI
 
 struct PaperWorkspaceView: View {
     @Bindable var store: PaperStore
-    let paperID: UUID
+    @Binding var paperID: UUID
     var onOpenMission: ((UUID) -> Void)?
     var onOpenCanvas: (() -> Void)?
     var onStartMission: ((String) -> Void)?
@@ -1295,6 +1295,8 @@ struct PaperWorkspaceView: View {
                         selectedStage = .conception
                         newTitle = ""
                         showingNewPaper = false
+                        // 新论文已落盘：立即把当前工作区切到这篇论文，而不是停留在旧论文。
+                        paperID = created.id
                         onOpenMission?(created.id)
                     }
                 }

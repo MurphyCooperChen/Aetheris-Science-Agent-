@@ -61,6 +61,7 @@ struct CodexWorkspaceView: View {
     @State var activeWorkflow: ResearchWorkflow?
     @State var didApplyLaunchMode = false
     @State var showingWorkflowTemplates = false
+    @State var missionDraft: MissionDraftRequest?
     @State var workflowPendingDeletion: ResearchWorkflow?
     @State var nameRequest: ResourceNameRequest?
     @State var pendingPromptAfterNaming: String?
@@ -316,6 +317,55 @@ struct CodexWorkspaceView: View {
             selectedPaperIDs = Set(store.papers.filter { $0.projectID == newValue }.map(\.id))
             selectedDatasetIDs = Set(store.datasets.filter { $0.projectID == newValue }.map(\.id))
         }
+        .sheet(item: $missionDraft) { draft in
+            missionComposerSheet(draft)
+        }
+    }
+
+    /// 长任务不再由一句话直接启动：先让用户确认问题、授权与预算，再创建并运行。
+    private func missionComposerSheet(_ draft: MissionDraftRequest) -> some View {
+        let authorization = MissionStartDefaults.authorization(approvalMode: approvalMode)
+        return MissionComposerView(
+            store: missionStore,
+            projectID: selectedProjectID,
+            initialQuestion: draft.question,
+            initialAuthorization: authorization,
+            showsTemplatePicker: draft.paperNodeID == nil,
+            onCancel: {
+                missionDraft = nil
+                if draft.paperNodeID == nil,
+                   prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    prompt = draft.question
+                }
+            },
+            onCreate: { question, auth, budget, template in
+                guard let profile = resolveRunProfile(promptOnMissing: true) else {
+                    missionDraft = nil
+                    if draft.paperNodeID == nil { prompt = question }
+                    return
+                }
+                missionDraft = nil
+                if let nodeID = draft.paperNodeID {
+                    launchPaperMission(
+                        nodeID: nodeID,
+                        question: question,
+                        authorization: auth,
+                        budget: budget,
+                        profileID: profile.id
+                    )
+                } else {
+                    createMission(
+                        question: question,
+                        authorization: auth,
+                        budget: budget,
+                        template: template,
+                        deliverables: researchDeliverables,
+                        preferredProfileID: profile.id,
+                        reuseConversationID: draft.conversationID
+                    )
+                }
+            }
+        )
     }
 
     private func deletePendingProject() {
@@ -533,11 +583,17 @@ struct CodexWorkspaceView: View {
 
     @ViewBuilder
     private var centerContent: some View {
-        if showingPaperWorkspace, let paperStore, let selectedPaperID {
+        if showingPaperWorkspace, let paperStore, let currentPaperID = selectedPaperID {
             PaperWorkspaceView(
                 store: paperStore,
-                paperID: selectedPaperID,
-                onOpenMission: { _ in },
+                paperID: Binding(
+                    get: { selectedPaperID ?? currentPaperID },
+                    set: { newID in
+                        selectedPaperID = newID
+                        paperStore.select(id: newID)
+                    }
+                ),
+                onOpenMission: { newID in openPaper(newID) },
                 onOpenCanvas: {
                     if let missionID = paperStore.paper(id: selectedPaperID)?.activeMissionID {
                         selectedMissionID = missionID
@@ -547,7 +603,7 @@ struct CodexWorkspaceView: View {
                     }
                 },
                 onStartMission: { nodeID in
-                    startPaperMission(nodeID: nodeID)
+                    presentPaperMission(nodeID: nodeID)
                 }
             )
         } else {
@@ -726,26 +782,6 @@ struct CodexWorkspaceView: View {
         return try? missionStore?.directory(for: mission)
     }
 
-    private func startResearchMission(question: String, profileID: UUID, conversationID: UUID?) {
-        var authorization = MissionAuthorization()
-        authorization.literatureSearch = true
-        authorization.writeNotes = approvalMode != "manual"
-        authorization.existingDataAnalysis = approvalMode != "manual"
-        authorization.executeCode = true
-        authorization.networkForCode = false
-        var budget = MissionBudget()
-        budget.maxModelCalls = 1_000
-        createMission(
-            question: question,
-            authorization: authorization,
-            budget: budget,
-            template: nil,
-            deliverables: researchDeliverables,
-            preferredProfileID: profileID,
-            reuseConversationID: conversationID
-        )
-    }
-
     private func createMission(
         question: String,
         authorization: MissionAuthorization,
@@ -866,20 +902,20 @@ struct CodexWorkspaceView: View {
         missionSidePrompt = ""
     }
 
-    private func startPaperMission(nodeID: String) {
+    /// 论文节点执行同样先进入任务确认页：代码执行、写入笔记等授权不再硬编码开启。
+    private func presentPaperMission(nodeID: String) {
         guard let paperID = selectedPaperID,
-              var paper = paperStore?.paper(id: paperID),
-              let definition = PaperNodeCatalog.definition(nodeID),
-              let profile = resolveRunProfile(promptOnMissing: true) else { return }
-        var authorization = MissionAuthorization()
-        authorization.literatureSearch = true
-        authorization.writeNotes = approvalMode != "manual"
-        authorization.existingDataAnalysis = approvalMode != "manual"
-        authorization.executeCode = true
-        authorization.networkForCode = false
-        var budget = MissionBudget()
-        budget.maxModelCalls = 1_000
-        let question = """
+              let paper = paperStore?.paper(id: paperID),
+              let definition = PaperNodeCatalog.definition(nodeID) else { return }
+        missionDraft = MissionDraftRequest(
+            question: paperMissionQuestion(paper: paper, definition: definition),
+            conversationID: conversation?.id,
+            paperNodeID: nodeID
+        )
+    }
+
+    private func paperMissionQuestion(paper: ResearchPaper, definition: PaperNodeDefinition) -> String {
+        """
         论文项目：\(paper.title)
         当前阶段：\(definition.stage.title)
         本次只聚焦 \(definition.id) \(definition.title)。
@@ -890,13 +926,25 @@ struct CodexWorkspaceView: View {
         已有缺口：\(paper.gaps.map(\.statement).joined(separator: "；"))
         请生成该节点的候选产物并保留来源；不得替作者做最终科学判断、作者确认或外部投稿。
         """
+    }
+
+    private func launchPaperMission(
+        nodeID: String,
+        question: String,
+        authorization: MissionAuthorization,
+        budget: MissionBudget,
+        profileID: UUID
+    ) {
+        guard let paperID = selectedPaperID,
+              var paper = paperStore?.paper(id: paperID),
+              let definition = PaperNodeCatalog.definition(nodeID) else { return }
         createMission(
             question: question,
             authorization: authorization,
             budget: budget,
             template: nil,
             deliverables: MissionDeliverableSelection(items: [.report]),
-            preferredProfileID: profile.id
+            preferredProfileID: profileID
         )
         guard let missionID = selectedMissionID else { return }
         paper.missionIDs.append(missionID)
@@ -1328,8 +1376,28 @@ struct CodexWorkspaceView: View {
     private func send() {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        guard let profile = resolveRunProfile(promptOnMissing: true) else { return }
         guard let runtime else { return }
+
+        let hasMission = selectedMissionID != nil || currentMission != nil
+        if ResearchMissionTrigger.shouldStart(
+            mode: composerMode,
+            text: text,
+            messageCount: conversation?.messages.count ?? 0,
+            hasMission: hasMission,
+            hasResources: !selectedPaperIDs.isEmpty || !selectedDatasetIDs.isEmpty || !pendingCanvasReferences.isEmpty
+        ) {
+            // 一句话不再直接创建并运行不可逆长任务：先进入任务确认页调整授权与预算。
+            latestMissionContextPacket = nil
+            missionDraft = MissionDraftRequest(
+                question: text,
+                conversationID: conversation?.id,
+                paperNodeID: nil
+            )
+            prompt = ""
+            return
+        }
+
+        guard let profile = resolveRunProfile(promptOnMissing: true) else { return }
 
         // Resolve the target before clearing the composer. On first launch
         // there may be no conversation yet; create it synchronously and use
@@ -1349,17 +1417,11 @@ struct CodexWorkspaceView: View {
             targetConversation = created
         }
 
-        let hasMission = selectedMissionID != nil || currentMission != nil
-        if ResearchMissionTrigger.shouldStart(
-            mode: composerMode,
-            text: text,
-            messageCount: targetConversation.messages.count,
-            hasMission: hasMission,
-            hasResources: !selectedPaperIDs.isEmpty || !selectedDatasetIDs.isEmpty || !pendingCanvasReferences.isEmpty
-        ) {
-            prompt = ""
-            latestMissionContextPacket = nil
-            startResearchMission(question: text, profileID: profile.id, conversationID: targetConversation.id)
+        guard ComposerSubmissionPolicy.canSubmit(
+            prompt: prompt,
+            isRunning: runtime.state(for: targetConversation.id)?.isRunning == true
+        ) else {
+            // 运行中/待审批时保留输入框内容，避免“已清空但没发出去”。
             return
         }
 
@@ -1697,6 +1759,14 @@ private struct WorkspaceResourceSheetsModifier: ViewModifier {
 struct CanvasReferenceTargetRequest: Identifiable {
     let id = UUID()
     let reference: CanvasContextReference
+}
+
+/// 一句话触发的长任务先落到确认页；用户确认授权与预算后才创建 Mission。
+struct MissionDraftRequest: Identifiable {
+    let id = UUID()
+    let question: String
+    let conversationID: UUID?
+    let paperNodeID: String?
 }
 
 private struct CanvasReferenceTargetSheet: View {

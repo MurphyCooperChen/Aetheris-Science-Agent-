@@ -50,6 +50,12 @@ struct CodexConversationColumn: View {
         runtime?.state(for: conversation?.id)
     }
 
+    /// 运行中与待审批都保持 `isRunning == true`，此时发送箭头会变成停止按钮。
+    /// 文本框仍需允许继续输入草稿，但不能把草稿当作新消息提交。
+    private var isBusy: Bool {
+        runState?.isRunning ?? false
+    }
+
     private var currentApproval: PendingApproval? {
         runState?.activeApproval
     }
@@ -639,13 +645,18 @@ struct CodexConversationColumn: View {
                 .padding(.top, 10)
             }
 
-            TextField("向科研 Agent 提问…", text: $prompt, axis: .vertical)
+            TextField(isBusy ? "任务运行中，可继续输入，结束后再发送…" : "向科研 Agent 提问…", text: $prompt, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
                 .foregroundStyle(CodexTheme.text)
                 .lineLimit(1...7)
                 .focused($focused)
-                .onSubmit(onSend)
+                .onSubmit {
+                    // 运行中按 Return 不能清空并吞掉草稿；保留文本，等本轮结束再发送。
+                    guard ComposerSubmissionPolicy.canSubmit(prompt: prompt, isRunning: isBusy) else { return }
+                    onSend()
+                }
+                .help(isBusy ? "当前任务仍在运行或等待审批；结束后即可发送" : "按 Return 发送")
                 .padding(.horizontal, 14)
                 .padding(.top, 14)
                 .padding(.bottom, 6)
@@ -787,7 +798,7 @@ struct CodexConversationColumn: View {
     }
 
     private var canSend: Bool {
-        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ComposerSubmissionPolicy.canSubmit(prompt: prompt, isRunning: isBusy)
     }
 
     private func referenceSubtitle(_ reference: CanvasContextReference) -> String {

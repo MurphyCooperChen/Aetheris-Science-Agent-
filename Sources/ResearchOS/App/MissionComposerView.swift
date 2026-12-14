@@ -5,13 +5,15 @@ struct MissionComposerView: View {
     let store: MissionStore?
     let projectID: UUID?
     let initialQuestion: String
+    var initialAuthorization = MissionAuthorization()
+    var showsTemplatePicker = true
     let onCancel: () -> Void
     let onCreate: (String, MissionAuthorization, MissionBudget, MissionTemplate?) -> Void
 
     @State private var question = ""
     @State private var authorization = MissionAuthorization()
     @State private var budget = MissionBudget()
-    @State private var template: MissionTemplate? = .fullDelivery
+    @State private var template: MissionTemplate?
     @State private var showAdvanced = false
 
     var body: some View {
@@ -44,17 +46,19 @@ struct MissionComposerView: View {
                     }
 
                 HStack(spacing: 10) {
-                    Text("起步方式")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(CodexTheme.secondary)
-                    Picker("", selection: $template) {
-                        Text("自动规划（推荐）").tag(MissionTemplate?.none)
-                        ForEach(MissionTemplate.allCases) { item in
-                            Text(item.title).tag(MissionTemplate?.some(item))
+                    if showsTemplatePicker {
+                        Text("起步方式")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(CodexTheme.secondary)
+                        Picker("", selection: $template) {
+                            Text("自动规划（推荐）").tag(MissionTemplate?.none)
+                            ForEach(MissionTemplate.allCases) { item in
+                                Text(item.title).tag(MissionTemplate?.some(item))
+                            }
                         }
+                        .labelsHidden()
+                        .frame(width: 190)
                     }
-                    .labelsHidden()
-                    .frame(width: 190)
                     Spacer()
                     Button(showAdvanced ? "收起授权与预算" : "授权与预算") { showAdvanced.toggle() }
                         .buttonStyle(.plain)
@@ -106,7 +110,10 @@ struct MissionComposerView: View {
             .padding(36)
             .frame(maxWidth: 820)
         }
-        .onAppear { question = initialQuestion }
+        .onAppear {
+            question = initialQuestion
+            authorization = initialAuthorization
+        }
     }
 }
 

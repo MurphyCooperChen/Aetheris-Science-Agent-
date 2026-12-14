@@ -465,3 +465,11 @@ enum AgentModelError: LocalizedError {
         }
     }
 }
+
+/// 输入框提交门控：运行中/待审批时只保留草稿，不把未发送的文本清空。
+enum ComposerSubmissionPolicy {
+    static func canSubmit(prompt: String, isRunning: Bool) -> Bool {
+        guard !isRunning else { return false }
+        return !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
