@@ -1,0 +1,10 @@
+{"title":"任务启动","detail":"实验室如何合成阿司匹林？请调研阿司匹林（aspirin\/acetylsalicylic acid）由水杨酸乙酰化的合成路线、催化剂与工艺改进，比较证据、安全性和可复现性；不要泛泛检索安全生产或犯罪治理。没有真实数据不要编造结果，最终生成证据矩阵、报告、网站和幻灯片。","taskID":null,"kind":"mission_started","date":"2026-12-13T05:19:47Z"}
+{"title":"开始执行任务图","detail":"C6BDBFFA-70EC-4224-97A4-220B1910C386","taskID":null,"kind":"dag_started","date":"2026-12-13T05:19:47Z"}
+{"title":"检索相关文献：运行中","detail":"执行中","taskID":"AA5922CF-7DA0-4E5E-8CAB-830CDA75BCFA","kind":"task_running","date":"2026-12-13T05:19:47Z"}
+{"title":"检索相关文献：已完成","detail":"完成 · [   {     \"abstract\" : \"\",     \"authors\" : \"\",     \"doi\" : \"10.31525\\\/cmr-21e0302\",     \"id\" : \"7EADB516-AABB-4133-BCB4-","taskID":"AA5922CF-7DA0-4E5E-8CAB-830CDA75BCFA","kind":"task_succeeded","date":"2026-12-13T05:19:59Z"}
+{"title":"交叉论证与证据矩阵：运行中","detail":"执行中","taskID":"F0F1EBA4-25C7-48E0-911A-93DF72FC14F7","kind":"task_running","date":"2026-12-13T05:19:59Z"}
+{"title":"交叉论证与证据矩阵：已完成","detail":"完成 · ## 主张—证据矩阵  | 主张 | 来源 | 立场 | 核验状态 | 说明 | | --- | --- | --- | --- | --- | | 乙酰水杨酸（阿司匹林）可由水杨酸经乙酰化反应制备，固体酸催化剂（如磷酸锆纳米颗粒）可在无溶","taskID":"F0F1EBA4-25C7-48E0-911A-93DF72FC14F7","kind":"task_succeeded","date":"2026-12-13T05:21:22Z"}
+{"title":"撰写综述：运行中","detail":"执行中","taskID":"8B8B3481-7CC6-4357-9E87-2B5673C88175","kind":"task_running","date":"2026-12-13T05:21:22Z"}
+{"title":"撰写综述：已完成","detail":"完成 · # 乙酰水杨酸（阿司匹林）相关研究证据综述  ## 一、综述范围与证据基础  本综述基于上游\"主张—证据矩阵\"中已核验的 18 条来源（DOI）与 18 项主张展开，覆盖五个主题域：**合成与催化**、**乙酰化试剂化学**、**过程监测与","taskID":"8B8B3481-7CC6-4357-9E87-2B5673C88175","kind":"task_succeeded","date":"2026-12-13T05:22:20Z"}
+{"title":"生成报告与幻灯片：运行中","detail":"执行中","taskID":"37950F6C-E5C7-466B-8047-98965B160A8F","kind":"task_running","date":"2026-12-13T05:22:20Z"}
+{"title":"生成报告与幻灯片：已完成","detail":"完成 · {   \"exports\" : [     {       \"detail\" : \"Markdown 报告，含摘要、正文、证据表与参考文献\",       \"kind\" : \"markdown\",       \"path\" : \"repor","taskID":"37950F6C-E5C7-466B-8047-98965B160A8F","kind":"task_succeeded","date":"2026-12-13T05:22:22Z"}

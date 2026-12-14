@@ -1,0 +1,375 @@
+{
+  "generatedAt" : "2026-12-13T05:21:22Z",
+  "items" : [
+    {
+      "claim" : "乙酰水杨酸（阿司匹林）可由水杨酸经乙酰化反应制备，固体酸催化剂（如磷酸锆纳米颗粒）可在无溶剂条件下高效催化该反应",
+      "detail" : "Hajipour 2014（J. Chin. Chem. Soc.）与其 2015 ChemInform 摘要为同一工作的不同载体；Heravi 2007（Arkivoc）用杂多酸\/乙酸酐独立报道水杨酸乙酰化合成阿司匹林，构成至少一个独立来源。注意 ChemInform 为二次摘要，独立性有限。",
+      "sourceIDs" : [
+        "10.1002\/jccs.201300522",
+        "10.1002\/chin.201508064",
+        "10.3998\/ark.5550190.0008.g13"
+      ],
+      "stance" : "support",
+      "status" : "cross_supported"
+    },
+    {
+      "claim" : "杂多酸在乙酸酐存在下可用于醇、酚及水杨酸的乙酰化，属于绿色友好协议",
+      "detail" : "单一来源（标题层面即陈述该协议），未见第二独立来源交叉验证；结论强度按单一来源计。",
+      "sourceIDs" : [
+        "10.3998\/ark.5550190.0008.g13"
+      ],
+      "stance" : "support",
+      "status" : "single_source"
+    },
+    {
+      "claim" : "乙酸酐–磷酸体系可用作乙酰化试剂",
+      "detail" : "Fatiadi 1968（Carbohydrate Research）题名明确为 acetylating agent；Fieser 试剂手册 2006 条目为二次汇编来源，两者可互相印证，但非完全独立（手册系对早期文献的汇编）。",
+      "sourceIDs" : [
+        "10.1016\/s0008-6215(00)81516-5",
+        "10.1002\/9780471264194.fos00037"
+      ],
+      "stance" : "support",
+      "status" : "cross_supported"
+    },
+    {
+      "claim" : "在线 ATR-FT-IR 可对酸介导的阿司匹林酯化过程进行实时监测",
+      "detail" : "单一来源（Chen & Yang 2022, Spectroscopy）；上游仅有题录、无摘要，监测精度与适用范围等具体结论未获文本核实，待查全文。",
+      "sourceIDs" : [
+        "10.56530\/spectroscopy.sp4582i4"
+      ],
+      "stance" : "support",
+      "status" : "single_source"
+    },
+    {
+      "claim" : "吸入型乙酰水杨酸可在人体中实现即时血小板抑制",
+      "detail" : "单一来源（Gurbel et al., Circulation 2020, 题名为 First In-Human Experience）；人体证据仅此一项，尚无第二独立研究交叉支持，且'即时抑制'的量化效应需全文核实。",
+      "sourceIDs" : [
+        "10.1161\/circulationaha.120.047477"
+      ],
+      "stance" : "support",
+      "status" : "single_source"
+    },
+    {
+      "claim" : "氯吡格雷\/乙酰水杨酸复方（Clopidogrel\/Acetylsalicylic acid Mylan）已在欧盟获批用于急性冠脉综合征\/心肌梗死",
+      "detail" : "EPAR 记录（2020，授权日期 09\/01\/2020，状态 Authorised）直接支持；2019 年 Summary of opinion 为其前置意见。两份文件同属 Case Medical Research 转载的 EMA 文件，属同一监管链条，不构成真正独立的第三方来源。",
+      "sourceIDs" : [
+        "10.31525\/cmr-27a547c",
+        "10.31525\/cmr-21e0302"
+      ],
+      "stance" : "support",
+      "status" : "cross_supported"
+    },
+    {
+      "claim" : "乙酰水杨酸与水杨酸之间存在临床药物相互作用",
+      "detail" : "单一来源（Miners 1989, Clin Pharmacokinet.，题名即为 Drug Interactions Involving Aspirin and Salicylic Acid）；具体相互作用类型与临床意义需全文核实。",
+      "sourceIDs" : [
+        "10.2165\/00003088-198917050-00003"
+      ],
+      "stance" : "support",
+      "status" : "single_source"
+    },
+    {
+      "claim" : "阿司匹林激发试验中可测定阿司匹林敏感受试者的血浆乙酰水杨酸与水杨酸水平",
+      "detail" : "单一来源（Dahlén et al. 1994, Allergy）；'敏感受试者'人群特征与水平数值需全文核实，不得由题名外推普适结论。",
+      "sourceIDs" : [
+        "10.1111\/j.1398-9995.1994.tb00772.x"
+      ],
+      "stance" : "support",
+      "status" : "single_source"
+    },
+    {
+      "claim" : "水杨酸与阿司匹林的同位（等排）结构变化会改变镇痛效应",
+      "detail" : "单一来源（Thompkins & Lee 1975, J. Pharm. Sci.，题名含 Comparison of Analgesic Effects）；具体构效关系方向未在上游摘要中给出，待核实。",
+      "sourceIDs" : [
+        "10.1002\/jps.2600640506"
+      ],
+      "stance" : "support",
+      "status" : "single_source"
+    },
+    {
+      "claim" : "经乙酰水杨酸改性的多孔壳聚糖膜具有蛋白吸附性能",
+      "detail" : "单一来源（Kubota et al. 1996, membrane）；膜的孔结构与吸附量数据需全文核实。",
+      "sourceIDs" : [
+        "10.5360\/membrane.21.386"
+      ],
+      "stance" : "support",
+      "status" : "single_source"
+    },
+    {
+      "claim" : "含乙酰水杨酸的交联壳聚糖水凝胶薄膜可用于生物医学领域",
+      "detail" : "单一来源且为 SSRN 预印本（Zhang et al. 2024），未经同行评审；'可用于生物医学应用'来自题名表述，具体性能与生物相容性结论尚无第二来源支持，待正式发表后核实。",
+      "sourceIDs" : [
+        "10.2139\/ssrn.4808091"
+      ],
+      "stance" : "support",
+      "status" : "single_source"
+    },
+    {
+      "claim" : "由废旧轮胎胶粉制备的非均相酸催化剂在酯化等反应中具有优异催化性能",
+      "detail" : "上游仅提供题名（Preparation of heterogeneous acid catalyst from crumb rubber），未见摘要\/全文；'制备'不能外推为'催化性能优异'，性能结论待核实。",
+      "sourceIDs" : [
+        "10.58837\/chula.the.2013.2021"
+      ],
+      "stance" : "neutral",
+      "status" : "single_source"
+    },
+    {
+      "claim" : "磷酸（由摩洛哥 Youssoufia 磷酸盐与硫酸\/盐酸\/乙酸制备）工艺的优化结果显示特定产率或规律性结论",
+      "detail" : "题名声称进行定性定量优化与有效性\/不规则性分析，但上游无摘要或数据；具体优化结果、产率与结论均待核实，不得以题名推断论文结论。",
+      "sourceIDs" : [
+        "10.21474\/ijar01\/23752"
+      ],
+      "stance" : "neutral",
+      "status" : "single_source"
+    },
+    {
+      "claim" : "在线 ATR-FT-IR 监测表明阿司匹林酯化遵循某特定反应级数或动力学模型",
+      "detail" : "上游仅有题名，未提供任何动力学或机理结论；反应级数、速率常数等主张无摘要\/全文支持，待核实，不得由题名推测。",
+      "sourceIDs" : [
+        "10.56530\/spectroscopy.sp4582i4"
+      ],
+      "stance" : "neutral",
+      "status" : "single_source"
+    },
+    {
+      "claim" : "离子交换树脂催化乙酸与甲醇酯化在该体系中具有最优选择性或转化率",
+      "detail" : "单一来源（Sert & Atalay 2011）题名仅表明'酯化研究'，具体转化率、选择性与最优条件无摘要支持，待全文核实。",
+      "sourceIDs" : [
+        "10.3184\/146867811x13095333117417"
+      ],
+      "stance" : "neutral",
+      "status" : "single_source"
+    },
+    {
+      "claim" : "阿司匹林应完全替代口服给药的其他水杨酸类镇痛药",
+      "detail" : "上游资料中无任何来源支持或反驳该主张；Gurbel 2020（吸入途径）与 Thompkins 1975（构效比较）均不能直接用于支持'替代'结论，缺乏可引用来源，待补充检索。",
+      "sourceIDs" : [
+
+      ],
+      "stance" : "neutral",
+      "status" : "unverified"
+    },
+    {
+      "claim" : "乙酰水杨酸的酯化\/乙酰化过程必须使用乙酸酐作为唯一乙酰化试剂",
+      "detail" : "Chu 1983 报道乙酰水杨酸本身可作为核苷乙酰化的乙酰化试剂，Hajipour 2014 使用无溶剂固体酸体系，说明乙酰化试剂与条件并非仅限乙酸酐单一路径；但该反驳基于题名层面，具体机制与适用范围需全文核实。",
+      "sourceIDs" : [
+        "10.1002\/jccs.201300522",
+        "10.1080\/07328318308079410"
+      ],
+      "stance" : "against",
+      "status" : "cross_supported"
+    }
+  ],
+  "sources" : [
+    {
+      "doi" : "10.31525\/cmr-21e0302",
+      "id" : "10.31525\/cmr-21e0302",
+      "kind" : "crossref",
+      "title" : "10.31525\/cmr-21e0302",
+      "url" : "https:\/\/doi.org\/10.31525\/cmr-21e0302"
+    },
+    {
+      "doi" : "10.1161\/circulationaha.120.047477",
+      "id" : "10.1161\/circulationaha.120.047477",
+      "kind" : "crossref",
+      "title" : "10.1161\/circulationaha.120.047477",
+      "url" : "https:\/\/doi.org\/10.1161\/circulationaha.120.047477"
+    },
+    {
+      "doi" : "10.1007\/springerreference_37294",
+      "id" : "10.1007\/springerreference_37294",
+      "kind" : "crossref",
+      "title" : "10.1007\/springerreference_37294",
+      "url" : "https:\/\/doi.org\/10.1007\/springerreference_37294"
+    },
+    {
+      "doi" : "10.58837\/chula.the.2013.2021",
+      "id" : "10.58837\/chula.the.2013.2021",
+      "kind" : "crossref",
+      "title" : "10.58837\/chula.the.2013.2021",
+      "url" : "https:\/\/doi.org\/10.58837\/chula.the.2013.2021"
+    },
+    {
+      "doi" : "10.5360\/membrane.21.386",
+      "id" : "10.5360\/membrane.21.386",
+      "kind" : "crossref",
+      "title" : "10.5360\/membrane.21.386",
+      "url" : "https:\/\/doi.org\/10.5360\/membrane.21.386"
+    },
+    {
+      "doi" : "10.2139\/ssrn.4808091",
+      "id" : "10.2139\/ssrn.4808091",
+      "kind" : "crossref",
+      "title" : "10.2139\/ssrn.4808091",
+      "url" : "https:\/\/doi.org\/10.2139\/ssrn.4808091"
+    },
+    {
+      "doi" : "10.31525\/cmr-27a547c",
+      "id" : "10.31525\/cmr-27a547c",
+      "kind" : "crossref",
+      "title" : "10.31525\/cmr-27a547c",
+      "url" : "https:\/\/doi.org\/10.31525\/cmr-27a547c"
+    },
+    {
+      "doi" : "10.1021\/acs.jpca.8b02432.s001",
+      "id" : "10.1021\/acs.jpca.8b02432.s001",
+      "kind" : "crossref",
+      "title" : "10.1021\/acs.jpca.8b02432.s001",
+      "url" : "https:\/\/doi.org\/10.1021\/acs.jpca.8b02432.s001"
+    },
+    {
+      "doi" : "10.1002\/9780471264194.fos00037",
+      "id" : "10.1002\/9780471264194.fos00037",
+      "kind" : "crossref",
+      "title" : "10.1002\/9780471264194.fos00037",
+      "url" : "https:\/\/doi.org\/10.1002\/9780471264194.fos00037"
+    },
+    {
+      "doi" : "10.21474\/ijar01\/23752",
+      "id" : "10.21474\/ijar01\/23752",
+      "kind" : "crossref",
+      "title" : "10.21474\/ijar01\/23752",
+      "url" : "https:\/\/doi.org\/10.21474\/ijar01\/23752"
+    },
+    {
+      "doi" : "10.1002\/0471264180.os050.01",
+      "id" : "10.1002\/0471264180.os050.01",
+      "kind" : "crossref",
+      "title" : "10.1002\/0471264180.os050.01",
+      "url" : "https:\/\/doi.org\/10.1002\/0471264180.os050.01"
+    },
+    {
+      "doi" : "10.1016\/s0008-6215(00)81516-5",
+      "id" : "10.1016\/s0008-6215(00)81516-5",
+      "kind" : "crossref",
+      "title" : "10.1016\/s0008-6215(00)81516-5",
+      "url" : "https:\/\/doi.org\/10.1016\/s0008-6215(00)81516-5"
+    },
+    {
+      "doi" : "10.1201\/9781482277272-20",
+      "id" : "10.1201\/9781482277272-20",
+      "kind" : "crossref",
+      "title" : "10.1201\/9781482277272-20",
+      "url" : "https:\/\/doi.org\/10.1201\/9781482277272-20"
+    },
+    {
+      "doi" : "10.3403\/30415498",
+      "id" : "10.3403\/30415498",
+      "kind" : "crossref",
+      "title" : "10.3403\/30415498",
+      "url" : "https:\/\/doi.org\/10.3403\/30415498"
+    },
+    {
+      "doi" : "10.1021\/ol0524048.s001",
+      "id" : "10.1021\/ol0524048.s001",
+      "kind" : "crossref",
+      "title" : "10.1021\/ol0524048.s001",
+      "url" : "https:\/\/doi.org\/10.1021\/ol0524048.s001"
+    },
+    {
+      "doi" : "10.1021\/acs.inorgchem.6c03901.s001",
+      "id" : "10.1021\/acs.inorgchem.6c03901.s001",
+      "kind" : "crossref",
+      "title" : "10.1021\/acs.inorgchem.6c03901.s001",
+      "url" : "https:\/\/doi.org\/10.1021\/acs.inorgchem.6c03901.s001"
+    },
+    {
+      "doi" : "10.56530\/spectroscopy.sp4582i4",
+      "id" : "10.56530\/spectroscopy.sp4582i4",
+      "kind" : "crossref",
+      "title" : "10.56530\/spectroscopy.sp4582i4",
+      "url" : "https:\/\/doi.org\/10.56530\/spectroscopy.sp4582i4"
+    },
+    {
+      "doi" : "10.5220\/0010137800002775",
+      "id" : "10.5220\/0010137800002775",
+      "kind" : "crossref",
+      "title" : "10.5220\/0010137800002775",
+      "url" : "https:\/\/doi.org\/10.5220\/0010137800002775"
+    },
+    {
+      "doi" : "10.3184\/146867811x13095333117417",
+      "id" : "10.3184\/146867811x13095333117417",
+      "kind" : "crossref",
+      "title" : "10.3184\/146867811x13095333117417",
+      "url" : "https:\/\/doi.org\/10.3184\/146867811x13095333117417"
+    },
+    {
+      "doi" : "10.4028\/www.scientific.net\/amr.881-883.35",
+      "id" : "10.4028\/www.scientific.net\/amr.881-883.35",
+      "kind" : "crossref",
+      "title" : "10.4028\/www.scientific.net\/amr.881-883.35",
+      "url" : "https:\/\/doi.org\/10.4028\/www.scientific.net\/amr.881-883.35"
+    },
+    {
+      "doi" : "10.1039\/d6ob00977h\/v1\/review1",
+      "id" : "10.1039\/d6ob00977h\/v1\/review1",
+      "kind" : "crossref",
+      "title" : "10.1039\/d6ob00977h\/v1\/review1",
+      "url" : "https:\/\/doi.org\/10.1039\/d6ob00977h\/v1\/review1"
+    },
+    {
+      "doi" : "10.2139\/ssrn.4206807",
+      "id" : "10.2139\/ssrn.4206807",
+      "kind" : "crossref",
+      "title" : "10.2139\/ssrn.4206807",
+      "url" : "https:\/\/doi.org\/10.2139\/ssrn.4206807"
+    },
+    {
+      "doi" : "10.2165\/00003088-198917050-00003",
+      "id" : "10.2165\/00003088-198917050-00003",
+      "kind" : "crossref",
+      "title" : "10.2165\/00003088-198917050-00003",
+      "url" : "https:\/\/doi.org\/10.2165\/00003088-198917050-00003"
+    },
+    {
+      "doi" : "10.1002\/chin.201508064",
+      "id" : "10.1002\/chin.201508064",
+      "kind" : "crossref",
+      "title" : "10.1002\/chin.201508064",
+      "url" : "https:\/\/doi.org\/10.1002\/chin.201508064"
+    },
+    {
+      "doi" : "10.3998\/ark.5550190.0008.g13",
+      "id" : "10.3998\/ark.5550190.0008.g13",
+      "kind" : "crossref",
+      "title" : "10.3998\/ark.5550190.0008.g13",
+      "url" : "https:\/\/doi.org\/10.3998\/ark.5550190.0008.g13"
+    },
+    {
+      "doi" : "10.1002\/jccs.201300522",
+      "id" : "10.1002\/jccs.201300522",
+      "kind" : "crossref",
+      "title" : "10.1002\/jccs.201300522",
+      "url" : "https:\/\/doi.org\/10.1002\/jccs.201300522"
+    },
+    {
+      "doi" : "10.1111\/j.1398-9995.1994.tb00772.x",
+      "id" : "10.1111\/j.1398-9995.1994.tb00772.x",
+      "kind" : "crossref",
+      "title" : "10.1111\/j.1398-9995.1994.tb00772.x",
+      "url" : "https:\/\/doi.org\/10.1111\/j.1398-9995.1994.tb00772.x"
+    },
+    {
+      "doi" : "10.1007\/springerreference_91664",
+      "id" : "10.1007\/springerreference_91664",
+      "kind" : "crossref",
+      "title" : "10.1007\/springerreference_91664",
+      "url" : "https:\/\/doi.org\/10.1007\/springerreference_91664"
+    },
+    {
+      "doi" : "10.1002\/jps.2600640506",
+      "id" : "10.1002\/jps.2600640506",
+      "kind" : "crossref",
+      "title" : "10.1002\/jps.2600640506",
+      "url" : "https:\/\/doi.org\/10.1002\/jps.2600640506"
+    },
+    {
+      "doi" : "10.1080\/07328318308079410",
+      "id" : "10.1080\/07328318308079410",
+      "kind" : "crossref",
+      "title" : "10.1080\/07328318308079410",
+      "url" : "https:\/\/doi.org\/10.1080\/07328318308079410"
+    }
+  ]
+}

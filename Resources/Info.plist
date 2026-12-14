@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>Aetheris Dev</string>
+	<key>CFBundleExecutable</key>
+	<string>ResearchOS</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.aetheris.desktop.dev</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Aetheris Dev</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.7.0</string>
+	<key>CFBundleVersion</key>
+	<string>11</string>
+	<key>AetherisReleasePaused</key>
+	<false/>
+	<key>AetherisUpdateChannel</key>
+	<string>dev</string>
+	<key>AetherisDataDirectory</key>
+	<string>LabCrew</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LabCrewUpdateFeedURL</key>
+	<string>https://aetheris-updates.pages.dev/dev/manifest.json</string>
+	<key>AetherisUpdatePublicKeys</key>
+	<dict>
+		<key>release-v1</key>
+		<string>/UiAfXbqR0msNBGHwUFSPjbBVW4EIjH4aK0UzmvaRjA=</string>
+	</dict>
+	<key>LabCrewUpdatePublicKey</key>
+	<string>/UiAfXbqR0msNBGHwUFSPjbBVW4EIjH4aK0UzmvaRjA=</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<false/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Aetheris local research workspace</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+</dict>
+</plist>

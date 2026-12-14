@@ -1,0 +1,13 @@
+{
+  "name": "aetheris-cloud",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Aetheris account, credits, model relay and signed release distribution Worker.",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
