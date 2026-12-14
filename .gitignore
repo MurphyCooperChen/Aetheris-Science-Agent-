@@ -41,6 +41,11 @@ demo-aspirin/
 /Aetheris-基础Agent能力差距调研-*.md
 /Aetheris-Agent任务流程重设计-*.md
 
+# 重复的图标中间资源；保留源图、根 iconset 与构建使用的 AppIcon.icns
+/Resources/AetherisIcon.iconset/
+/Resources/icon_512x512.png
+/Resources/icon_512x512@2x.png
+
 # 环境变量、密钥与会话文件（不提交）
 .dev.vars
 .env
