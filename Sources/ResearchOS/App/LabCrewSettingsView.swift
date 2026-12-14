@@ -57,7 +57,7 @@ struct AetherisSettingsView: View {
     ) {
         _section = State(initialValue: section)
         _selectedProjectID = State(initialValue: selectedProjectID)
-        _updateManager = State(initialValue: updateManager ?? AppUpdateManager())
+        _updateManager = State(initialValue: updateManager ?? AppUpdateManager.makeDefault())
         _cloudAccount = State(initialValue: cloudAccount ?? CloudSessionCoordinator.shared)
     }
 

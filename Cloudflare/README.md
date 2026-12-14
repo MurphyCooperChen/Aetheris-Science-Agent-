@@ -14,8 +14,16 @@ npm test
 
 ## 部署（不在本次交付中执行）
 
-1. 在 Cloudflare 创建 KV namespace、名为 `aetheris-identity` 的 D1 database，以及名为 `aetheris-releases` 的 R2 bucket。
-2. 核对 `wrangler.jsonc` 的 `kv_namespaces` 中 `AETHERIS_KV` ID 是否属于目标环境，并将 `REPLACE_WITH_AETHERIS_D1_DATABASE_ID` 替换为真实 D1 ID；如 database 名称不同，同步修改配置。`AETHERIS_DB` 是 `/v2/auth/*`、设备吊销、刷新轮换和一次性旧会话兑换的必要绑定；未配置时这些接口返回 503。更新分发还需要为 `AETHERIS_RELEASES` 配置 R2 bucket 绑定；当前仓库的 `wrangler.jsonc` 尚未包含该绑定，不能据此认定更新上传/下载已具备生产配置。
+1. 在 Cloudflare 创建 KV namespace、名为 `aetheris-identity` 的 D1 database，以及名为 `aetheris-releases` 的 R2 bucket：
+
+```sh
+npx wrangler kv namespace create AETHERIS_KV
+npx wrangler d1 create aetheris-identity
+npx wrangler r2 bucket create aetheris-releases
+```
+
+把命令输出的 ID 填回 `wrangler.jsonc`。
+2. 核对 `wrangler.jsonc` 的 `kv_namespaces` 中 `AETHERIS_KV` ID 是否属于目标环境，并将 `REPLACE_WITH_AETHERIS_D1_DATABASE_ID` 替换为真实 D1 ID；如 database 名称不同，同步修改配置。`AETHERIS_DB` 是 `/v2/auth/*`、设备吊销、刷新轮换和一次性旧会话兑换的必要绑定；未配置时这些接口返回 503。更新分发使用 `r2_buckets` 中的 `AETHERIS_RELEASES` → `aetheris-releases` 绑定；如 bucket 名称不同，同步修改 `bucket_name`。
 3. 设置 secrets（不要写入 `wrangler.jsonc`）：
 
 ```sh
@@ -30,8 +38,24 @@ npx wrangler secret put AETHERIS_FINGERPRINT_PEPPER
 `UPSTREAM_BASE_URL` 是非 secret 变量时可加入 `vars`，也可按环境设置；必须为 HTTPS，例如 `https://api.example.com/v1`。不要在日志、客户端或仓库中保存真实 token。
 
 4. 按需设置非敏感变量：`APP_ORIGIN`（默认 `null`，禁止浏览器跨域；macOS 原生请求不受 CORS 限制）、`ALLOWED_MODELS`（逗号分隔，空为不限制模型名）、`SIGNUP_CREDITS`、`CREDITS_PER_1K_TOKENS`、`PRICE_MULTIPLIER`、`CREDITS_PER_CNY`、`MODEL_PRICING_JSON`、`RELAY_RESERVE_CREDITS`、`RELAY_MODE`。
-5. 先在本地 D1 或临时环境验证，再由运营方对目标 D1 按顺序应用 `migrations/0001_identity.sql` 和 `0002_legacy_exchange_and_password_verification.sql`。生产执行不属于本次交付，必须单独批准。旧 KV 用户批量迁移默认 dry-run；只有在保留 ID/积分、处理邮箱/ID 冲突并完成 D1 登录验证后，才可由运维调用 `migrateLegacyUsers({ apply: true, clearLegacyPassword: true })`。`clearLegacyPassword` 仍要求账户存在 `legacy_password_verified_at`，单独的运维开关不能清除未验证 verifier。
+5. 先在本地 D1 或临时环境验证，再由运营方对目标 D1 按顺序应用 `migrations/0001_identity.sql`、`0002_legacy_exchange_and_password_verification.sql` 和 `0003_update_channels.sql`（本地可用 `npx wrangler d1 migrations apply aetheris-identity --local`，生产用 `--remote`，执行前必须单独批准）。生产执行不属于本次交付。旧 KV 用户批量迁移默认 dry-run；只有在保留 ID/积分、处理邮箱/ID 冲突并完成 D1 登录验证后，才可由运维调用 `migrateLegacyUsers({ apply: true, clearLegacyPassword: true })`。`clearLegacyPassword` 仍要求账户存在 `legacy_password_verified_at`，单独的运维开关不能清除未验证 verifier。
 6. 检查配置后由运营方自行执行 `npx wrangler deploy`；本次交付不执行部署。仓库 `wrangler.jsonc` 显式使用 `RELAY_MODE=beta`，不会因代码默认值而退回匿名 trial。
+
+### 发布 stable / beta 更新（示例）
+
+```sh
+# manifest 必须已使用 Ed25519 私钥签名；Worker 只保存原始字段，不代签。
+npx wrangler r2 object put aetheris-releases/updates/stable/Aetheris-0.7.0.zip --file dist/Aetheris-0.7.0.zip
+curl -X PUT "https://<worker-host>/v1/admin/updates/stable/manifest.json" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data-binary @stable-manifest.json
+
+# beta 同理，将 stable 换成 beta；写入后 KV update:channel:<channel> 与 D1
+# update_releases 会记录该通道的最新版本。
+```
+
+发布顺序建议先上传 ZIP，再上传 manifest，避免客户端在包尚未就绪时收到更新。
 
 `RELAY_MODE=beta` 要求有效 v2 访问令牌、账户、设备和会话，不检查余额、不预扣或写积分流水，成功响应带 `X-Aetheris-Billing: beta-free`。过渡期旧 KV Bearer 仅在 `LEGACY_SESSIONS_ENABLED=true` 且尚未兑换时按兼容逻辑接受；完成一次性兑换后立即失效。`trial` 允许匿名调用且始终免费；`closed` 要求登录且有积分并进行预扣/结算；`open` 仅允许 `ADMIN_TOKEN` 管理调用，不经过用户积分。速率限制是 Worker isolate 内存中的 best-effort 固定窗口，不是全局限额或支付级风控。
 
@@ -50,10 +74,13 @@ npx wrangler secret put AETHERIS_FINGERPRINT_PEPPER
 | `POST /v1/admin/credits/grant` | 管理员；`{email,amount,reason,idempotencyKey}`，非零整数；同键同指纹重放，同键不同请求 `409` |
 | `POST /v1/billing/checkout` | `501 payments_not_configured` |
 | `POST /v1/relay/chat/completions` | 登录会话；OpenAI chat completions 请求，最大 1 MiB；支持 `stream` |
-| `GET /v1/update/info?currentVersion=1.2.3` | 有更新时在顶层及 `manifest` 返回清单；否则 `updateAvailable:false` |
-| `GET /updates/manifest.json` | R2 `updates/manifest.json`，公开缓存 60 秒 |
+| `GET /v1/update/info?currentVersion=1.2.3` | 公开；有更新时在顶层及 `manifest` 返回清单；否则 `updateAvailable:false` |
+| `GET /v2/updates/check?channel=stable\|beta&currentVersion=1.2.3&build=12` | 需要登录 Bearer；按通道读取已签名清单并做版本/build 比较，写入 D1 `update_checks` |
+| `GET /v2/updates/download/<channel>/<file>.zip` | 需要登录 Bearer；流式读取 R2 通道更新包，`Cache-Control: private, no-store` |
+| `GET /updates/manifest.json` | R2 `updates/manifest.json`，公开缓存 60 秒（旧版回退） |
 | `GET /updates/<file>` | 仅 `.json` / `.zip`；读取 R2 `updates/<file>` |
 | `PUT /v1/admin/updates/<filename>` | 管理员；仅 `manifest.json` 或 `Aetheris-*.zip`，最大 300 MiB，流式写 R2 |
+| `PUT /v1/admin/updates/<channel>/<filename>` | 管理员；通道仅 `stable`/`beta`；清单额外写入 KV 与 D1 `update_releases` |
 | `GET /v1/health` | `{ok:true,service:"aetheris-cloud",version}` |
 
 ### 代金券积分与真实价格
@@ -100,3 +127,5 @@ MODEL_PRICING_JSON='{"deepseek-flash":{"inputCNYPerMillion":1,"outputCNYPerMilli
 ### 更新安全边界
 
 Worker 只存储和分发清单，不验证也不重建签名；`sha256`、`signature` 等字段原样保留。App 必须继续验证 Ed25519 签名、SHA-256、大小和版本，不能因来自此 Worker 而跳过验证。
+
+`/v2/updates/check` 仅用于账号鉴权与通道选择：登录用户优先使用该接口，未登录、令牌失效或端点未部署时 App 退回公开 `/{channel}/manifest.json`。稳定构建请求 `stable`，dev/beta 构建请求 `beta`。两条路径使用同一签名清单格式和本地校验逻辑，因此降级不会降低安装门槛。D1/KV 只记录通道发布元数据与检查审计，不参与信任判断。

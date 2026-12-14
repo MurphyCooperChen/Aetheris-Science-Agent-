@@ -83,6 +83,9 @@ export class IdentityRepository {
   async consumeNonce(_deviceId, _nonce, _expiresAt, _now) { throw new Error("not implemented"); }
   async pruneIdentity(_now) { throw new Error("not implemented"); }
   async addSecurityEvent(_event) { throw new Error("not implemented"); }
+
+  async recordUpdateRelease(_release) { throw new Error("not implemented"); }
+  async recordUpdateCheck(_check) { throw new Error("not implemented"); }
 }
 
 function checkChanges(result, code = "state_conflict") {
@@ -582,7 +585,39 @@ export class D1IdentityRepository extends IdentityRepository {
       this.db.prepare("DELETE FROM security_events WHERE created_at <= ?").bind(
         now - 90 * 24 * 60 * 60 * 1000,
       ),
+      this.db.prepare("DELETE FROM update_checks WHERE created_at <= ?").bind(
+        now - 90 * 24 * 60 * 60 * 1000,
+      ),
     ]);
+  }
+
+  async recordUpdateRelease(release) {
+    await this.run(
+      `INSERT INTO update_releases
+        (channel,version,build,file,sha256,size,key_id,published_at,manifest_key,updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(channel) DO UPDATE SET
+         version=excluded.version, build=excluded.build, file=excluded.file,
+         sha256=excluded.sha256, size=excluded.size, key_id=excluded.key_id,
+         published_at=excluded.published_at, manifest_key=excluded.manifest_key,
+         updated_at=excluded.updated_at`,
+      release.channel, release.version, release.build, release.file,
+      release.sha256, release.size, release.key_id || null,
+      release.published_at || null, release.manifest_key, release.updated_at,
+    );
+  }
+
+  async recordUpdateCheck(check) {
+    await this.run(
+      `INSERT INTO update_checks
+        (id,account_id,device_id,channel,current_version,current_build,
+         latest_version,latest_build,update_available,created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      check.id, check.account_id || null, check.device_id || null, check.channel,
+      check.current_version, check.current_build || null,
+      check.latest_version || null, check.latest_build || null,
+      check.update_available ? 1 : 0, check.created_at,
+    );
   }
 }
 
@@ -598,7 +633,7 @@ export class MemoryIdentityRepository extends IdentityRepository {
     this.tables = Object.fromEntries([
       "accounts", "auth_devices", "auth_sessions", "auth_access_tokens",
       "refresh_tokens", "auth_invites", "security_events", "auth_nonces",
-      "legacy_session_exchanges",
+      "legacy_session_exchanges", "update_releases", "update_checks",
     ].map((name) => [name, new Map()]));
     for (const [name, rows] of Object.entries(initial)) {
       for (const row of rows) this.tables[name].set(row.id || row.token_hash, clone(row));
@@ -1060,6 +1095,21 @@ export class MemoryIdentityRepository extends IdentityRepository {
       for (const [key, row] of this.tables.security_events) {
         if (row.created_at <= cutoff) this.tables.security_events.delete(key);
       }
+      for (const [key, row] of this.tables.update_checks) {
+        if (row.created_at <= cutoff) this.tables.update_checks.delete(key);
+      }
+    });
+  }
+
+  async recordUpdateRelease(release) {
+    return this.serialize(async () => {
+      this.tables.update_releases.set(release.channel, clone(release));
+    });
+  }
+
+  async recordUpdateCheck(check) {
+    return this.serialize(async () => {
+      this.tables.update_checks.set(check.id, clone(check));
     });
   }
 }

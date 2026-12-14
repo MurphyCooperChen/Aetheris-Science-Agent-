@@ -472,12 +472,267 @@ final class AppUpdateManagerTests: XCTestCase {
         try? FileManager.default.removeItem(at: support)
     }
 
+    func testAuthenticatedCheckSendsBearerAndUsesAccountChannel() async throws {
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
+        let bundle = try makeVersionBundle(version: "1.0.0", build: "3")
+        let token = "at_\(String(repeating: "a", count: 43))"
+        let manager = makeManager(
+            signer: signer,
+            bundle: bundle,
+            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
+            tokenProvider: { token }
+        )
+        var captured: URLRequest?
+        UpdateMockURLProtocol.handler = { request in
+            captured = request
+            let manifest = try self.signedManifest(version: "1.1.0", build: "4", key: signingKey)
+            return try Self.jsonResponse(request, UpdateCheckEnvelope(
+                updateAvailable: true,
+                channel: "stable",
+                latestVersion: "1.1.0",
+                latestBuild: "4",
+                manifest: manifest
+            ))
+        }
+
+        await manager.checkForUpdates()
+        guard case .available(let available) = manager.state else {
+            return XCTFail("authenticated channel should offer 1.1.0, actual \(manager.state)")
+        }
+        XCTAssertEqual(available.build, "4")
+        XCTAssertTrue(manager.lastCheckUsedAccountChannel)
+        XCTAssertEqual(captured?.value(forHTTPHeaderField: "Authorization"), "Bearer \(token)")
+        let components = try XCTUnwrap(URLComponents(url: try XCTUnwrap(captured?.url), resolvingAgainstBaseURL: false))
+        XCTAssertEqual(components.path, "/v2/updates/check")
+        XCTAssertEqual(components.queryItems?.first { $0.name == "channel" }?.value, "stable")
+        XCTAssertEqual(components.queryItems?.first { $0.name == "currentVersion" }?.value, "1.0.0")
+        XCTAssertEqual(components.queryItems?.first { $0.name == "build" }?.value, "3")
+    }
+
+    func testBetaChannelMapsToAuthenticatedBetaCheck() async throws {
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
+        let bundle = try makeVersionBundle(version: "1.0.0", build: "3", channel: "beta")
+        let manager = makeManager(
+            signer: signer,
+            bundle: bundle,
+            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
+            tokenProvider: { "at_\(String(repeating: "b", count: 43))" }
+        )
+        var requestedChannel: String?
+        UpdateMockURLProtocol.handler = { request in
+            let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
+            requestedChannel = components?.queryItems?.first { $0.name == "channel" }?.value
+            let manifest = try self.signedManifest(version: "2.0.0", build: "20", key: signingKey)
+            return try Self.jsonResponse(request, UpdateCheckEnvelope(
+                updateAvailable: true,
+                channel: "beta",
+                latestVersion: "2.0.0",
+                latestBuild: "20",
+                manifest: manifest
+            ))
+        }
+
+        await manager.checkForUpdates()
+        XCTAssertEqual(manager.channel, "beta")
+        XCTAssertEqual(requestedChannel, "beta")
+        guard case .available = manager.state else {
+            return XCTFail("beta channel should offer 2.0.0, actual \(manager.state)")
+        }
+    }
+
+    func testSignedOutFallsBackToPublicFeed() async throws {
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
+        let bundle = try makeVersionBundle(version: "1.0.0", build: "3")
+        let manager = makeManager(
+            signer: signer,
+            bundle: bundle,
+            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
+            tokenProvider: { nil }
+        )
+        var requestedURL: URL?
+        UpdateMockURLProtocol.handler = { request in
+            requestedURL = request.url
+            let manifest = try self.signedManifest(version: "1.1.0", build: "4", key: signingKey)
+            return try Self.response(request, manifest)
+        }
+
+        await manager.checkForUpdates()
+        XCTAssertFalse(manager.lastCheckUsedAccountChannel)
+        XCTAssertEqual(requestedURL?.host, AppUpdateManager.officialUpdateHost)
+        XCTAssertNil(UpdateMockURLProtocol.lastRequest?.value(forHTTPHeaderField: "Authorization"))
+        guard case .available = manager.state else {
+            return XCTFail("public signed manifest should still be accepted")
+        }
+    }
+
+    func testEmptyAccountChannelFallsBackToPublicFeed() async throws {
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
+        let bundle = try makeVersionBundle(version: "1.0.0", build: "3", channel: "dev")
+        let manager = makeManager(
+            signer: signer,
+            bundle: bundle,
+            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
+            tokenProvider: { "at_\(String(repeating: "f", count: 43))" }
+        )
+        var paths: [String] = []
+        UpdateMockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            paths.append(path)
+            if path == "/v2/updates/check" {
+                return try Self.jsonResponse(request, EmptyUpdateCheckEnvelope(
+                    updateAvailable: false,
+                    channel: "beta",
+                    latestVersion: nil,
+                    latestBuild: nil,
+                    manifest: nil
+                ))
+            }
+            let manifest = try self.signedManifest(version: "1.1.0", build: "4", key: signingKey)
+            return try Self.response(request, manifest)
+        }
+
+        await manager.checkForUpdates()
+        XCTAssertEqual(paths, ["/v2/updates/check", "/dev/manifest.json"])
+        XCTAssertFalse(manager.lastCheckUsedAccountChannel)
+        guard case .available = manager.state else {
+            return XCTFail("empty account channel should fall back to the public dev feed")
+        }
+    }
+
+    func testAuthenticatedEndpointFailureFallsBackToPublicFeed() async throws {
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
+        let bundle = try makeVersionBundle(version: "1.0.0", build: "3")
+        let manager = makeManager(
+            signer: signer,
+            bundle: bundle,
+            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
+            tokenProvider: { "at_\(String(repeating: "c", count: 43))" }
+        )
+        var paths: [String] = []
+        UpdateMockURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            paths.append(path)
+            if path == "/v2/updates/check" {
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: 503, httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (response, Data(#"{"error":{"code":"temporarily_unavailable"}}"#.utf8))
+            }
+            let manifest = try self.signedManifest(version: "1.1.0", build: "4", key: signingKey)
+            return try Self.response(request, manifest)
+        }
+
+        await manager.checkForUpdates()
+        XCTAssertEqual(paths, ["/v2/updates/check", "/stable/manifest.json"])
+        XCTAssertFalse(manager.lastCheckUsedAccountChannel)
+        guard case .available = manager.state else {
+            return XCTFail("fallback public feed should still offer 1.1.0")
+        }
+    }
+
+    func testAuthenticatedManifestStillRequiresValidSignature() async throws {
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
+        let bundle = try makeVersionBundle(version: "1.0.0", build: "3")
+        let manager = makeManager(
+            signer: signer,
+            bundle: bundle,
+            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
+            tokenProvider: { "at_\(String(repeating: "d", count: 43))" }
+        )
+        UpdateMockURLProtocol.handler = { request in
+            if request.url?.path == "/v2/updates/check" {
+                let tampered = self.makeManifest(version: "9.9.9", build: "99", signature: "invalid")
+                return try Self.jsonResponse(request, UpdateCheckEnvelope(
+                    updateAvailable: true,
+                    channel: "stable",
+                    latestVersion: "9.9.9",
+                    latestBuild: "99",
+                    manifest: tampered
+                ))
+            }
+            let tampered = self.makeManifest(version: "9.9.9", build: "99", signature: "invalid")
+            return try Self.response(request, tampered)
+        }
+
+        await manager.checkForUpdates()
+        guard case .failed(let message) = manager.state else {
+            return XCTFail("invalid signature must not be trusted, actual \(manager.state)")
+        }
+        XCTAssertTrue(message.contains("签名"))
+    }
+
+    func testAuthenticatedDownloadSendsBearerAndKeepsChecksumVerification() async throws {
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
+        let bundle = try makeVersionBundle(version: "1.0.0", build: "3")
+        let token = "at_\(String(repeating: "e", count: 43))"
+        let support = FileManager.default.temporaryDirectory
+            .appendingPathComponent("update-auth-support-\(UUID().uuidString)", isDirectory: true)
+        let configuration = AppUpdateConfiguration(
+            allowsCustomFeed: true, applicationSupportDirectory: support
+        )
+        let manager = makeManager(
+            signer: signer,
+            bundle: bundle,
+            configuration: configuration,
+            updateAPIBaseURL: URL(string: "https://aetheris-api.pages.dev"),
+            tokenProvider: { token }
+        )
+        let payload = Data("authenticated update payload".utf8)
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let manifest = try signedManifest(
+            version: "1.1.0", build: "4", key: signingKey, size: payload.count, sha256: digest
+        )
+        var downloadRequest: URLRequest?
+        UpdateMockURLProtocol.handler = { request in
+            if request.url?.path == "/v2/updates/check" {
+                return try Self.jsonResponse(request, UpdateCheckEnvelope(
+                    updateAvailable: true,
+                    channel: "stable",
+                    latestVersion: "1.1.0",
+                    latestBuild: "4",
+                    manifest: manifest
+                ))
+            }
+            downloadRequest = request
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": String(payload.count)]
+            )!
+            return (response, payload)
+        }
+
+        await manager.checkForUpdates()
+        guard case .available = manager.state else {
+            return XCTFail("authenticated check should offer the update")
+        }
+        await manager.downloadAndVerify(manifest)
+        guard case .ready = manager.state else {
+            return XCTFail("authenticated download should verify, actual \(manager.state)")
+        }
+        XCTAssertEqual(downloadRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer \(token)")
+        let components = try XCTUnwrap(URLComponents(
+            url: try XCTUnwrap(downloadRequest?.url), resolvingAgainstBaseURL: false
+        ))
+        XCTAssertEqual(components.path, "/v2/updates/download/stable/\(manifest.file)")
+        try? FileManager.default.removeItem(at: support)
+    }
+
     private func makeManager(
         signer: AppReleaseSigner,
         bundle: Bundle,
         defaults: UserDefaults? = nil,
         configuration: AppUpdateConfiguration = AppUpdateConfiguration(allowsCustomFeed: true),
-        additionalHeaders: [AnyHashable: Any]? = nil
+        additionalHeaders: [AnyHashable: Any]? = nil,
+        updateAPIBaseURL: URL? = nil,
+        tokenProvider: (@MainActor () async -> String?)? = nil
     ) -> AppUpdateManager {
         let protocolClass = UpdateMockURLProtocol.self
         let sessionConfiguration = URLSessionConfiguration.ephemeral
@@ -491,7 +746,9 @@ final class AppUpdateManagerTests: XCTestCase {
             bundle: bundle,
             defaults: actualDefaults,
             releasePaused: false,
-            configuration: configuration
+            configuration: configuration,
+            updateAPIBaseURL: updateAPIBaseURL,
+            accountTokenProvider: tokenProvider
         )
     }
 
@@ -568,16 +825,17 @@ final class AppUpdateManagerTests: XCTestCase {
         )
     }
 
-    private func makeVersionBundle(version: String, build: String) throws -> Bundle {
+    private func makeVersionBundle(version: String, build: String, channel: String? = nil) throws -> Bundle {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("LabCrew-version-bundle-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let plist = directory.appendingPathComponent("Info.plist")
-        let values: [String: Any] = [
+        var values: [String: Any] = [
             "CFBundleShortVersionString": version,
             "CFBundleVersion": build,
             "CFBundleIdentifier": "local.aetheris.desktop.dev",
         ]
+        if let channel { values["AetherisUpdateChannel"] = channel }
         let data = try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0)
         try data.write(to: plist)
         return try XCTUnwrap(Bundle(url: directory))
@@ -590,7 +848,11 @@ final class AppUpdateManagerTests: XCTestCase {
     }
 
     private static func response(_ request: URLRequest, _ manifest: AppReleaseManifest) throws -> (HTTPURLResponse, Data) {
-        let data = try JSONEncoder().encode(manifest)
+        try jsonResponse(request, manifest)
+    }
+
+    private static func jsonResponse<T: Encodable>(_ request: URLRequest, _ value: T) throws -> (HTTPURLResponse, Data) {
+        let data = try JSONEncoder().encode(value)
         let response = HTTPURLResponse(
             url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
             headerFields: ["Content-Type": "application/json", "Content-Length": String(data.count)]
@@ -599,18 +861,42 @@ final class AppUpdateManagerTests: XCTestCase {
     }
 }
 
+private struct UpdateCheckEnvelope: Encodable {
+    let updateAvailable: Bool
+    let channel: String
+    let latestVersion: String
+    let latestBuild: String
+    let manifest: AppReleaseManifest
+}
+
+private struct EmptyUpdateCheckEnvelope: Encodable {
+    let updateAvailable: Bool
+    let channel: String
+    let latestVersion: String?
+    let latestBuild: String?
+    let manifest: AppReleaseManifest?
+}
+
 private final class UpdateMockURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var _handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    private static var _lastRequest: URLRequest?
 
     static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))? {
         get { lock.lock(); defer { lock.unlock() }; return _handler }
         set { lock.lock(); _handler = newValue; lock.unlock() }
     }
 
+    static var lastRequest: URLRequest? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastRequest
+    }
+
     static func reset() {
         lock.lock()
         _handler = nil
+        _lastRequest = nil
         lock.unlock()
     }
 
@@ -618,6 +904,9 @@ private final class UpdateMockURLProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        Self.lock.lock()
+        Self._lastRequest = request
+        Self.lock.unlock()
         guard let handler = Self.handler else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
             return

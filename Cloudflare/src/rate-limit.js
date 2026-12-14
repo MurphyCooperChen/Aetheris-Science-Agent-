@@ -20,6 +20,8 @@ const LIMITS = {
   updates_admin: 30,
   updates_public: 180,
   update_info: 120,
+  update_check: 120,
+  update_download: 60,
   health: 120,
   billing: 20,
 };
@@ -38,6 +40,8 @@ export function rateLimitRoute(pathname, method) {
   if (pathname === "/v1/models") return "model_catalog";
   if (pathname.startsWith("/v1/admin/updates/")) return "updates_admin";
   if (pathname === "/v1/update/info") return "update_info";
+  if (pathname === "/v2/updates/check") return "update_check";
+  if (pathname.startsWith("/v2/updates/download/")) return "update_download";
   if (pathname.startsWith("/updates/")) return "updates_public";
   if (pathname === "/v1/health") return "health";
   if (pathname === "/v1/billing/checkout") return "billing";

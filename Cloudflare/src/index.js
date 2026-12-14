@@ -23,7 +23,13 @@ import {
 } from "./routes-v2-auth.js";
 import { relayChat } from "./relay.js";
 import { publicModelCatalog } from "./models.js";
-import { getUpdate, putUpdate, updateInfo } from "./updates.js";
+import {
+  checkUpdateV2,
+  downloadUpdateV2,
+  getUpdate,
+  putUpdate,
+  updateInfo,
+} from "./updates.js";
 
 const ROUTE_METHODS = new Map([
   ["/v1/auth/register", ["POST"]],
@@ -47,6 +53,7 @@ const ROUTE_METHODS = new Map([
   ["/v1/relay/chat/completions", ["POST"]],
   ["/v1/models", ["GET"]],
   ["/v1/update/info", ["GET"]],
+  ["/v2/updates/check", ["GET"]],
   ["/v1/health", ["GET"]],
 ]);
 
@@ -97,6 +104,12 @@ async function dispatch(request, env, config, url, origin, ctx) {
       throw error;
     }
     return json((await putUpdate(request, env, pathname)).body, 201, origin);
+  }
+  if (pathname.startsWith("/v2/updates/download/")) {
+    if (method !== "GET") {
+      throw new HttpError(405, "method_not_allowed", "不支持该请求方法。");
+    }
+    return downloadUpdateV2(request, env, config, pathname);
   }
   if (pathname.startsWith("/updates/")) {
     if (method !== "GET") {
@@ -217,6 +230,10 @@ async function dispatch(request, env, config, url, origin, ctx) {
       });
     case "/v1/update/info": {
       const result = await updateInfo(request, env, url);
+      return json(result.body, result.status, origin);
+    }
+    case "/v2/updates/check": {
+      const result = await checkUpdateV2(request, env, config, url);
       return json(result.body, result.status, origin);
     }
     default:

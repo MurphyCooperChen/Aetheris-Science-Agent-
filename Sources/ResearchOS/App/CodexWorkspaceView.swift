@@ -44,7 +44,7 @@ struct CodexWorkspaceView: View {
     @State var artifactPreview: MissionArtifactPreviewRequest?
     @State var runtime: AgentRuntime?
     @State var workflowExecution: WorkflowExecutionViewModel?
-    @State var updateManager = AppUpdateManager()
+    @State var updateManager = AppUpdateManager.makeDefault()
     @State var cloudAccount = CloudSessionCoordinator.shared
     @State var missionStore: MissionStore?
     @State var paperStore: PaperStore?
@@ -975,7 +975,11 @@ struct CodexWorkspaceView: View {
     }
 
     private func initialize() {
-        Task { await cloudAccount.restore() }
+        Task {
+            // 先恢复云端会话，自动更新检查才能使用账号通道；未登录时仍会自然降级。
+            await cloudAccount.restore()
+            await updateManager.checkAutomaticallyIfNeeded()
+        }
         agentStore.syncCloudModels(CloudModelDescriptor.builtIn)
         let trialProfile = agentStore.ensureCloudTrialProfile()
         if agentStore.selectedProfile == nil {
@@ -1014,7 +1018,6 @@ struct CodexWorkspaceView: View {
         if runtime == nil {
             runtime = AgentRuntime(store: store, agentStore: agentStore, runHistory: runHistory)
             runHistory.markInterruptedRuns()
-            Task { await updateManager.checkAutomaticallyIfNeeded() }
         }
         runtime?.approvalMode = approvalMode
         if workflowExecution == nil {

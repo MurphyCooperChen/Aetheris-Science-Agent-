@@ -591,8 +591,8 @@ struct SettingsAboutPage: View {
                 SettingsRow(icon: "atom", title: "Aetheris", detail: "版本 \(updateManager.currentVersion) · 本地工作区版") {
                     SettingsCopyButton(text: updateManager.currentVersion, title: "复制版本")
                 }
-                SettingsRow(icon: "checkmark.seal", title: "更新通道", detail: AppUpdateManager.isReleasePaused ? "内测期暂停公开发布，不启用公开自动更新。" : "正式通道保留 SHA-256 与签名校验。") {
-                    Text(AppUpdateManager.isReleasePaused ? "内测" : "正式").font(.system(size: 10)).foregroundStyle(CodexTheme.secondary)
+                SettingsRow(icon: "checkmark.seal", title: "更新通道", detail: AppUpdateManager.isReleasePaused ? "内测期暂停公开发布，不启用公开自动更新。" : "\(updateManager.channel) 通道：登录后走账号鉴权清单，未登录退回公开清单；两者都强制校验 SHA-256 与签名。") {
+                    Text(AppUpdateManager.isReleasePaused ? "内测" : updateManager.channel).font(.system(size: 10)).foregroundStyle(CodexTheme.secondary)
                 }
                 SettingsRow(icon: "arrow.triangle.2.circlepath", title: "自动检查", detail: "正式发布后可自动检查；当前发布暂停时禁用。") {
                     Toggle("", isOn: $updateManager.automaticallyChecks)
@@ -647,7 +647,9 @@ struct SettingsAboutPage: View {
         case .available(let manifest): "发现新版本 \(manifest.version)（build \(manifest.build)）。"
         case .downloading(let progress): "正在下载 \(Int(progress * 100))%"
         case .ready(_, let manifest): "版本 \(manifest.version) 已下载并通过校验。"
-        case .upToDate: "当前已是更新清单中的最新版本。"
+        case .upToDate: updateManager.lastCheckUsedAccountChannel
+            ? "当前已是账号通道中的最新版本。"
+            : "当前已是公开清单中的最新版本（未登录或账号通道不可用）。"
         case .failed(let message): message
         }
     }

@@ -109,3 +109,39 @@ test("nonce uniqueness and account deletion cleanup SQL execute locally", async 
   const event = await repository.first("SELECT * FROM security_events WHERE id = ?", "event-1");
   assert.equal(event.account_id, null);
 });
+
+test("update channel release and check records execute and prune on SQLite", async () => {
+  const { repository } = createSQLiteRepository();
+  await repository.recordUpdateRelease({
+    channel: "stable", version: "1.2.0", build: "12",
+    file: "Aetheris-1.2.0.zip", sha256: "a".repeat(64), size: 1024,
+    key_id: "release-v1", published_at: "2026-12-15T00:00:00Z",
+    manifest_key: "updates/stable/manifest.json", updated_at: now,
+  });
+  await repository.recordUpdateRelease({
+    channel: "stable", version: "1.3.0", build: "13",
+    file: "Aetheris-1.3.0.zip", sha256: "b".repeat(64), size: 2048,
+    key_id: "release-v1", published_at: null,
+    manifest_key: "updates/stable/manifest.json", updated_at: now + 1,
+  });
+  const release = await repository.first("SELECT * FROM update_releases WHERE channel = ?", "stable");
+  assert.equal(release.version, "1.3.0");
+  assert.equal(release.build, "13");
+
+  await repository.recordUpdateCheck({
+    id: "check-1", account_id: "account-1", device_id: "device-1",
+    channel: "stable", current_version: "1.2.0", current_build: "12",
+    latest_version: "1.3.0", latest_build: "13", update_available: 1,
+    created_at: now,
+  });
+  const check = await repository.first("SELECT * FROM update_checks WHERE id = ?", "check-1");
+  assert.equal(check.update_available, 1);
+  assert.equal(check.latest_build, "13");
+
+  await repository.pruneIdentity(now + 91 * 86400_000);
+  assert.equal(await repository.first("SELECT * FROM update_checks WHERE id = ?", "check-1"), null);
+  assert.notEqual(
+    await repository.first("SELECT * FROM update_releases WHERE channel = ?", "stable"),
+    null,
+  );
+});

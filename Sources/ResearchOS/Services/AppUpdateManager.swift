@@ -191,10 +191,19 @@ final class AppUpdateManager {
     var downloadProgress: Double = 0
     /// 静默检查是否发现了新版本（用于全局提示条；手动检查不依赖它）。
     var silentUpdateAvailable = false
+    /// 最近一次检查是否走了登录账号通道；未登录或账号通道不可用时退回公开清单。
+    private(set) var lastCheckUsedAccountChannel = false
     var currentVersion: String {
         bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     }
+    var currentBuildNumber: String {
+        bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+    }
     var allowsCustomFeed: Bool { configuration.allowsCustomFeed }
+    /// Info.plist 中的原始通道（stable/beta/dev）。
+    let channel: String
+    /// 服务端 /v2/updates/check 只接受 stable/beta；dev 构建按 beta 预发布通道处理。
+    var apiChannel: String { channel == "stable" ? "stable" : "beta" }
 
     private var customFeedURLString: String
     private let officialFeedURLString: String
@@ -204,6 +213,9 @@ final class AppUpdateManager {
     private let defaults: UserDefaults
     private let configuration: AppUpdateConfiguration
     private let downloadLimit: Int64
+    private let updateAPIBaseURL: URL?
+    private let accountTokenProvider: (@MainActor () async -> String?)?
+    private var authenticatedDownloadBaseURL: URL?
 
     static let autoCheckKey = "LabCrewAutoCheckUpdates"
     static let lastCheckKey = "LabCrewLastUpdateCheck"
@@ -254,7 +266,9 @@ final class AppUpdateManager {
         releasePaused: Bool? = nil,
         configuration: AppUpdateConfiguration = AppUpdateConfiguration(),
         allowsCustomFeed: Bool? = nil,
-        maximumDownloadBytes: Int64? = nil
+        maximumDownloadBytes: Int64? = nil,
+        updateAPIBaseURL: URL? = nil,
+        accountTokenProvider: (@MainActor () async -> String?)? = nil
     ) {
         var resolvedConfiguration = configuration
         if let allowsCustomFeed {
@@ -275,7 +289,13 @@ final class AppUpdateManager {
         let safeChannel = channel.range(of: #"^[A-Za-z0-9_-]{1,32}$"#, options: .regularExpression) != nil
             ? channel
             : "stable"
+        self.channel = safeChannel
         officialFeedURLString = "https://\(Self.officialUpdateHost)/\(safeChannel)/manifest.json"
+        // Release 始终锁定官方云端 origin；Debug 可指向本地 Worker 做联调。
+        self.updateAPIBaseURL = updateAPIBaseURL.flatMap {
+            try? ConnectionPolicy.validateCloudBaseURL($0.absoluteString)
+        }
+        self.accountTokenProvider = accountTokenProvider
 
         if resolvedConfiguration.allowsCustomFeed {
             let bundledFeed = bundle.object(forInfoDictionaryKey: "LabCrewUpdateFeedURL") as? String
@@ -309,6 +329,17 @@ final class AppUpdateManager {
         } else {
             self.signer = nil
         }
+    }
+
+    /// 生产入口：已登录时使用账号鉴权的 stable/beta 通道检查，未登录时自动
+    /// 退回公开清单。测试与无账号场景仍可直接使用 `AppUpdateManager()`。
+    static func makeDefault() -> AppUpdateManager {
+        AppUpdateManager(
+            updateAPIBaseURL: ConnectionPolicy.officialCloudURL,
+            accountTokenProvider: {
+                try? await CloudSessionCoordinator.shared.validAccessToken()
+            }
+        )
     }
 
     private static func sanitizedUpdateSession(from session: URLSession?) -> URLSession {
@@ -406,6 +437,89 @@ final class AppUpdateManager {
             defaults.set(feedURLString, forKey: Self.feedURLKey)
         }
         if !silent { state = .checking }
+
+        if await performAuthenticatedCheck(silent: silent) { return }
+        await performPublicFeedCheck(feedURL: feedURL, silent: silent)
+    }
+
+    /// 登录后优先走带账号鉴权的通道检查；未登录、令牌失效或端点不可用时
+    /// 返回 false，由调用方退回公开清单（签名与版本校验完全一致）。
+    private func performAuthenticatedCheck(silent: Bool) async -> Bool {
+        guard let baseURL = updateAPIBaseURL,
+              let tokenProvider = accountTokenProvider,
+              let token = await tokenProvider(),
+              !token.isEmpty,
+              var components = URLComponents(
+                url: baseURL.appendingPathComponent("v2/updates/check"),
+                resolvingAgainstBaseURL: false
+              ) else {
+            return false
+        }
+        components.queryItems = [
+            URLQueryItem(name: "channel", value: apiChannel),
+            URLQueryItem(name: "currentVersion", value: currentVersion),
+            URLQueryItem(name: "build", value: currentBuildNumber),
+        ]
+        guard let endpoint = components.url,
+              let apiOrigin = try? ConnectionPolicy.origin(from: baseURL),
+              (try? ConnectionPolicy.origin(from: endpoint)) == apiOrigin,
+              let bearer = Self.credentialValue(token) else {
+            return false
+        }
+
+        do {
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "GET"
+            request.timeoutInterval = 20
+            request.httpShouldHandleCookies = false
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("Aetheris/0.7.0 (macOS)", forHTTPHeaderField: "User-Agent")
+            request.setValue(bearer, forHTTPHeaderField: "Authorization")
+            let data = try await fetchManifestData(request: request, requireAPIOrigin: true)
+            let response = try JSONDecoder().decode(AppUpdateCheckResponse.self, from: data)
+            authenticatedDownloadBaseURL = nil
+            lastCheckUsedAccountChannel = true
+            guard let manifest = response.manifest else {
+                // 通道尚未发布任何清单时，继续尝试公开清单，避免 dev/beta
+                // 构建因账号通道为空而完全看不到更新。
+                guard response.latestVersion != nil else {
+                    lastCheckUsedAccountChannel = false
+                    return false
+                }
+                lastSuccessfulCheck = Date()
+                silentUpdateAvailable = false
+                state = .upToDate
+                return true
+            }
+            try Self.validateManifest(manifest)
+            // 账号通道只负责选择清单，签名/校验和/大小/降级判断仍在本地执行。
+            try verifySignature(manifest)
+            authenticatedDownloadBaseURL = baseURL
+            lastSuccessfulCheck = Date()
+            if isNewer(manifest) {
+                if silent && isSkipped(manifest) {
+                    silentUpdateAvailable = false
+                    state = .idle
+                    return true
+                }
+                silentUpdateAvailable = silent
+                state = .available(manifest)
+            } else {
+                silentUpdateAvailable = false
+                state = .upToDate
+            }
+            return true
+        } catch {
+            authenticatedDownloadBaseURL = nil
+            lastCheckUsedAccountChannel = false
+            return false
+        }
+    }
+
+    private func performPublicFeedCheck(feedURL: URL, silent: Bool) async {
+        authenticatedDownloadBaseURL = nil
+        lastCheckUsedAccountChannel = false
         do {
             let data = try await fetchManifest(from: feedURL)
             let manifest = try JSONDecoder().decode(AppReleaseManifest.self, from: data)
@@ -455,9 +569,9 @@ final class AppUpdateManager {
             state = .failed(AppUpdateError.downloadTooLarge.localizedDescription)
             return
         }
-        guard let feedURL = try? resolvedFeedURL(),
-              let fileURL = URL(string: manifest.file, relativeTo: feedURL.deletingLastPathComponent())?.standardized,
-              Self.isAllowedUpdateURL(fileURL, allowLoopbackHTTP: allowsCustomFeed) else {
+        guard let target = await downloadTarget(for: manifest),
+              Self.isAllowedUpdateURL(target.url, allowLoopbackHTTP: allowsCustomFeed),
+              !target.requiresAPIOrigin || isValidAPIUpdateURL(target.url) else {
             state = .failed(AppUpdateError.invalidFeed.localizedDescription)
             return
         }
@@ -468,14 +582,18 @@ final class AppUpdateManager {
             .appendingPathComponent("Aetheris-download-\(UUID().uuidString).zip")
         var keepTemporaryFile = false
         do {
-            var request = URLRequest(url: fileURL)
+            var request = URLRequest(url: target.url)
             request.httpShouldHandleCookies = false
             request.cachePolicy = .reloadIgnoringLocalCacheData
+            if let authorization = target.authorization {
+                request.setValue(authorization, forHTTPHeaderField: "Authorization")
+            }
             let delegate = UpdateRedirectDelegate(allowCrossOrigin: true, allowLoopbackHTTP: allowsCustomFeed)
             let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   let finalURL = response.url ?? request.url,
-                  Self.isAllowedUpdateURL(finalURL, allowLoopbackHTTP: allowsCustomFeed) else {
+                  Self.isAllowedUpdateURL(finalURL, allowLoopbackHTTP: allowsCustomFeed),
+                  !target.requiresAPIOrigin || isValidAPIUpdateURL(finalURL) else {
                 throw AppUpdateError.invalidFeed
             }
 
@@ -698,11 +816,16 @@ final class AppUpdateManager {
         var request = URLRequest(url: url)
         request.httpShouldHandleCookies = false
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        return try await fetchManifestData(request: request, requireAPIOrigin: false)
+    }
+
+    private func fetchManifestData(request: URLRequest, requireAPIOrigin: Bool) async throws -> Data {
         let delegate = UpdateRedirectDelegate(allowCrossOrigin: false, allowLoopbackHTTP: allowsCustomFeed)
         let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let finalURL = response.url ?? request.url,
-              Self.isAllowedUpdateURL(finalURL, allowLoopbackHTTP: allowsCustomFeed) else {
+              Self.isAllowedUpdateURL(finalURL, allowLoopbackHTTP: allowsCustomFeed),
+              !requireAPIOrigin || isValidAPIUpdateURL(finalURL) else {
             throw AppUpdateError.invalidFeed
         }
         if http.expectedContentLength > Self.maximumManifestBytes {
@@ -719,6 +842,44 @@ final class AppUpdateManager {
             data.append(byte)
         }
         return data
+    }
+
+    /// 账号通道检查成功后，下载走 `/v2/updates/download/<channel>/<file>` 并携带
+    /// Bearer；否则退回公开清单所在目录的相对地址，不附加任何凭证。
+    private func downloadTarget(for manifest: AppReleaseManifest) async -> DownloadTarget? {
+        if let baseURL = authenticatedDownloadBaseURL,
+           let tokenProvider = accountTokenProvider,
+           let token = await tokenProvider(),
+           !token.isEmpty,
+           let bearer = Self.credentialValue(token),
+           var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) {
+            let basePath = components.path.hasSuffix("/")
+                ? String(components.path.dropLast())
+                : components.path
+            components.path = "\(basePath)/v2/updates/download/\(apiChannel)/\(manifest.file)"
+            if let url = components.url {
+                return DownloadTarget(url: url, authorization: bearer, requiresAPIOrigin: true)
+            }
+        }
+        guard let feedURL = try? resolvedFeedURL(),
+              let fileURL = URL(string: manifest.file, relativeTo: feedURL.deletingLastPathComponent())?.standardized else {
+            return nil
+        }
+        return DownloadTarget(url: fileURL, authorization: nil, requiresAPIOrigin: false)
+    }
+
+    private func isValidAPIUpdateURL(_ url: URL) -> Bool {
+        guard let baseURL = updateAPIBaseURL,
+              let expected = try? ConnectionPolicy.origin(from: baseURL),
+              let actual = try? ConnectionPolicy.origin(from: url) else {
+            return false
+        }
+        return expected == actual
+    }
+
+    private nonisolated static func credentialValue(_ token: String) -> String? {
+        guard (try? ConnectionPolicy.validateCredentialHeaderValue(token)) != nil else { return nil }
+        return "Bearer \(token)"
     }
 
     private func resolvedFeedURL() throws -> URL {
@@ -886,6 +1047,20 @@ final class AppUpdateManager {
     private func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
+}
+
+private struct DownloadTarget {
+    let url: URL
+    let authorization: String?
+    let requiresAPIOrigin: Bool
+}
+
+private struct AppUpdateCheckResponse: Decodable {
+    let updateAvailable: Bool
+    let channel: String?
+    let latestVersion: String?
+    let latestBuild: String?
+    let manifest: AppReleaseManifest?
 }
 
 private final class UpdateRedirectDelegate: NSObject, URLSessionTaskDelegate {

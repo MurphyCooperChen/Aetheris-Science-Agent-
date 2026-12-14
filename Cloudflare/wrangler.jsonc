@@ -34,5 +34,11 @@
       "database_id": "REPLACE_WITH_AETHERIS_D1_DATABASE_ID",
       "migrations_dir": "migrations"
     }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "AETHERIS_RELEASES",
+      "bucket_name": "aetheris-releases"
+    }
   ]
 }
