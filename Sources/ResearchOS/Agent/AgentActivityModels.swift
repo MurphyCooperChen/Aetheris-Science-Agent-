@@ -194,19 +194,34 @@ enum AgentActivityBuilder {
         )
     }
 
-    static func liveActivity(state: AgentRunState) -> AgentTurnActivity {
+    /// 流式阶段可用的步骤流。
+    ///
+    /// 传入已持久化的消息后，会跳过已经出现在对话消息里的步骤与思考摘要，
+    /// 避免常驻步骤流与消息内容重复显示。未传消息时保持旧行为（全部展示）。
+    static func liveActivity(state: AgentRunState, persistedMessages: [AgentMessage] = []) -> AgentTurnActivity {
         var activity = AgentTurnActivity()
-        if let reasoning = state.reasoningSummaries.last?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !reasoning.isEmpty {
+        let persistedReasoning = Set(
+            persistedMessages.compactMap {
+                $0.reasoningContent?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        )
+        for (index, summary) in state.reasoningSummaries.enumerated() {
+            let reasoning = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !reasoning.isEmpty, !persistedReasoning.contains(reasoning) else { continue }
             activity.reasoning.append(AgentActivityItem(
-                id: "live-reasoning",
+                id: "live-reasoning-\(index)",
                 kind: .reasoning,
-                title: "最近思考摘要",
+                title: "思考摘要",
                 detail: reasoning
             ))
         }
-        activity.tools = state.steps.enumerated().map { index, step in
-            AgentActivityItem(
+        // 正在进行的那一轮 assistant 消息在工具执行前就已写入，其中已经包含
+        // running 的工具调用；这里不再重复绘制。
+        let persistedCallIDs = Set(persistedMessages.flatMap { $0.toolCalls.map(\.id) })
+            .union(persistedMessages.compactMap { $0.role == .tool ? $0.toolCallID : nil })
+        activity.tools = state.steps.enumerated().compactMap { index, step in
+            guard !persistedCallIDs.contains(step.id) else { return nil }
+            return AgentActivityItem(
                 id: "live-\(step.id)-\(index)",
                 kind: .tool,
                 title: step.title,
@@ -288,5 +303,91 @@ enum AgentActivityBuilder {
             return json.isEmpty ? nil : json
         }
         return text
+    }
+}
+
+/// 常驻的单行步骤摘要。
+///
+/// PM 规格：步骤流不能藏在两级折叠后，必须直接显示
+/// 「已完成 N 步 · 关键动作 · 耗时」；运行中显示当前步骤。
+struct AgentTurnStepSummary: Equatable {
+    var totalSteps: Int
+    var completedSteps: Int
+    var runningTitle: String?
+    var keyActions: [String]
+    var duration: TimeInterval?
+    var isRunning: Bool
+    var failureCount: Int
+
+    var hasSteps: Bool { totalSteps > 0 }
+
+    var headline: String {
+        var parts: [String] = []
+        if totalSteps == 0 {
+            parts.append(isRunning ? "正在准备回答" : "本轮没有工具步骤")
+        } else if isRunning {
+            parts.append("已完成 \(completedSteps)/\(totalSteps) 步")
+        } else {
+            parts.append("已完成 \(totalSteps) 步")
+        }
+        if isRunning, let runningTitle, !runningTitle.isEmpty {
+            parts.append("当前：\(runningTitle)")
+        } else if !keyActions.isEmpty {
+            parts.append(keyActions.joined(separator: "、"))
+        }
+        if failureCount > 0 {
+            parts.append("\(failureCount) 步未成功")
+        }
+        if let durationText = Self.durationText(duration) {
+            parts.append("用时 \(durationText)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// 面向用户的时长文案；nil 表示没有可靠的耗时数据，宁可不显示。
+    static func durationText(_ seconds: TimeInterval?) -> String? {
+        guard let seconds, seconds.isFinite, seconds >= 0 else { return nil }
+        if seconds < 1 { return "不到 1 秒" }
+        let total = Int(seconds.rounded())
+        if total < 60 { return "\(total) 秒" }
+        if total < 3_600 {
+            let minutes = total / 60
+            let remainder = total % 60
+            return remainder == 0 ? "\(minutes) 分" : "\(minutes) 分 \(remainder) 秒"
+        }
+        let hours = total / 3_600
+        let minutes = (total % 3_600) / 60
+        return minutes == 0 ? "\(hours) 小时" : "\(hours) 小时 \(minutes) 分"
+    }
+}
+
+enum AgentTurnSummaryBuilder {
+    static func summary(
+        activity: AgentTurnActivity,
+        duration: TimeInterval?,
+        isRunning: Bool,
+        maxActions: Int = 3
+    ) -> AgentTurnStepSummary {
+        let steps = activity.tools + activity.orphanTools
+        var seenTitles = Set<String>()
+        var keyActions: [String] = []
+        var runningTitle: String?
+        for step in steps {
+            if step.status == .running, runningTitle == nil {
+                runningTitle = step.title
+            }
+            if seenTitles.insert(step.title).inserted {
+                keyActions.append(step.title)
+            }
+        }
+        return AgentTurnStepSummary(
+            totalSteps: steps.count,
+            completedSteps: steps.filter { $0.status == .completed }.count,
+            runningTitle: runningTitle,
+            keyActions: Array(keyActions.prefix(max(0, maxActions))),
+            duration: duration,
+            isRunning: isRunning,
+            failureCount: activity.failureCount
+        )
     }
 }
