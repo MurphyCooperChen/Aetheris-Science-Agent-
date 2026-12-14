@@ -28,6 +28,18 @@ DerivedData/
 *~
 *.pid
 *.stackdump
+*.aux
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# 本地任务运行现场、导出样例与内部交接材料（保留本地，不公开跟踪）
+demo-aspirin/
+/Aetheris-Handoff-*.md
+/Aetheris-基础Agent能力差距调研-*.md
+/Aetheris-Agent任务流程重设计-*.md
 
 # 环境变量、密钥与会话文件（不提交）
 .dev.vars
