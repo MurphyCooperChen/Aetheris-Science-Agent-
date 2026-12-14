@@ -47,6 +47,14 @@ struct AgentRunEvent: Identifiable, Codable, Equatable {
     var duration: TimeInterval?
     var attempt: Int?
     var truncated: Bool
+    /// P5 trajectory 字段：计划步骤下标、Thought、工具名、毫秒耗时、错误分类、token 估算。
+    var planIndex: Int?
+    var thought: String?
+    var tool: String?
+    var durationMS: Int?
+    var errorKind: String?
+    var tokens: AgentRunTokenUsage?
+    var compaction: AgentCompactionTimeline?
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -61,6 +69,13 @@ struct AgentRunEvent: Identifiable, Codable, Equatable {
         duration = try c.decodeIfPresent(TimeInterval.self, forKey: .duration)
         attempt = try c.decodeIfPresent(Int.self, forKey: .attempt)
         truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        planIndex = try c.decodeIfPresent(Int.self, forKey: .planIndex)
+        thought = try c.decodeIfPresent(String.self, forKey: .thought)
+        tool = try c.decodeIfPresent(String.self, forKey: .tool)
+        durationMS = try c.decodeIfPresent(Int.self, forKey: .durationMS)
+        errorKind = try c.decodeIfPresent(String.self, forKey: .errorKind)
+        tokens = try c.decodeIfPresent(AgentRunTokenUsage.self, forKey: .tokens)
+        compaction = try c.decodeIfPresent(AgentCompactionTimeline.self, forKey: .compaction)
     }
 
     init(
@@ -74,7 +89,14 @@ struct AgentRunEvent: Identifiable, Codable, Equatable {
         toolCallID: String? = nil,
         duration: TimeInterval? = nil,
         attempt: Int? = nil,
-        truncated: Bool = false
+        truncated: Bool = false,
+        planIndex: Int? = nil,
+        thought: String? = nil,
+        tool: String? = nil,
+        durationMS: Int? = nil,
+        errorKind: String? = nil,
+        tokens: AgentRunTokenUsage? = nil,
+        compaction: AgentCompactionTimeline? = nil
     ) {
         self.id = id
         self.sequence = sequence
@@ -87,6 +109,13 @@ struct AgentRunEvent: Identifiable, Codable, Equatable {
         self.duration = duration
         self.attempt = attempt
         self.truncated = truncated
+        self.planIndex = planIndex
+        self.thought = thought
+        self.tool = tool
+        self.durationMS = durationMS
+        self.errorKind = errorKind
+        self.tokens = tokens
+        self.compaction = compaction
     }
 
     enum Kind {
@@ -103,6 +132,29 @@ struct AgentRunEvent: Identifiable, Codable, Equatable {
         static let error = "error"
         static let cancelled = "cancelled"
         static let runCompleted = "run_completed"
+        static let compaction = "compaction"
+    }
+}
+
+/// trajectory 错误分类（写入 timeline 的 error_kind）。
+enum AgentRunErrorKind {
+    static let permissionDenied = "permission_denied"
+    static let userRejected = "user_rejected"
+    static let toolError = "tool_error"
+    static let modelError = "model_error"
+    static let cancelled = "cancelled"
+    static let budgetExceeded = "budget_exceeded"
+    static let contextOverflow = "context_overflow"
+    static let compactionFailed = "compaction_failed"
+    static let compactionNoReduction = "compaction_no_reduction"
+    static let possibleTaskLoss = "possible_task_loss"
+
+    static func tool(_ status: ToolCallStatus) -> String? {
+        switch status {
+        case .failed: return toolError
+        case .rejected: return userRejected
+        default: return nil
+        }
     }
 }
 
@@ -184,6 +236,7 @@ final class AgentRunHistoryStore {
     private(set) var lastError: String?
 
     private let fileURL: URL
+    private let runsDirectory: URL
     private let fileManager: FileManager
     private let maxRunCount: Int
     var writeGate: WorkspaceWriteGate?
@@ -192,6 +245,7 @@ final class AgentRunHistoryStore {
         fileManager = .default
         self.maxRunCount = maxRunCount
         let runsDirectory = storageDirectory.appendingPathComponent("Runs", isDirectory: true)
+        self.runsDirectory = runsDirectory
         try? fileManager.createDirectory(at: runsDirectory, withIntermediateDirectories: true)
         fileURL = runsDirectory.appendingPathComponent("agent-runs.json")
         load()
@@ -235,11 +289,21 @@ final class AgentRunHistoryStore {
         toolCallID: String? = nil,
         duration: TimeInterval? = nil,
         attempt: Int? = nil,
-        secrets: [String] = []
+        secrets: [String] = [],
+        planIndex: Int? = nil,
+        thought: String? = nil,
+        tool: String? = nil,
+        durationMS: Int? = nil,
+        errorKind: String? = nil,
+        tokens: AgentRunTokenUsage? = nil,
+        compaction: AgentCompactionTimeline? = nil
     ) {
         guard let index = runs.firstIndex(where: { $0.id == runID }) else { return }
         let clean = AgentEventSanitizer.sanitize(detail, secrets: secrets)
         let sequence = (runs[index].events.map(\.sequence).max() ?? 0) + 1
+        let cleanThought = thought.map {
+            AgentEventSanitizer.sanitize($0, secrets: secrets, limit: 800).text
+        }
         let event = AgentRunEvent(
             sequence: sequence,
             kind: kind,
@@ -249,10 +313,76 @@ final class AgentRunHistoryStore {
             toolCallID: toolCallID,
             duration: duration,
             attempt: attempt,
-            truncated: clean.truncated
+            truncated: clean.truncated,
+            planIndex: planIndex,
+            thought: cleanThought,
+            tool: tool,
+            durationMS: durationMS,
+            errorKind: errorKind,
+            tokens: tokens,
+            compaction: compaction
         )
         runs[index].events.append(event)
         persist()
+        appendTimeline(event, runID: runID)
+    }
+
+    /// P5：每个 run 独立 trajectory（Runs/<runID>/timeline.jsonl），
+    /// 与 Mission 的 timeline.jsonl 同构但互不影响。
+    func timelineURL(for runID: UUID) -> URL {
+        runsDirectory
+            .appendingPathComponent(runID.uuidString, isDirectory: true)
+            .appendingPathComponent("timeline.jsonl")
+    }
+
+    private func appendTimeline(_ event: AgentRunEvent, runID: UUID) {
+        guard writeGate?.isActive != false else { return }
+        let directory = runsDirectory.appendingPathComponent(runID.uuidString, isDirectory: true)
+        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        var object: [String: Any] = [
+            "run_id": runID.uuidString,
+            "seq": event.sequence,
+            "date": ISO8601DateFormatter().string(from: event.date),
+            "kind": event.kind,
+            "title": event.title,
+            "detail": event.detail,
+            "status": event.status
+        ]
+        if let toolCallID = event.toolCallID { object["tool_call_id"] = toolCallID }
+        if let planIndex = event.planIndex { object["plan_index"] = planIndex }
+        if let thought = event.thought, !thought.isEmpty { object["thought"] = thought }
+        if let tool = event.tool { object["tool"] = tool }
+        if let durationMS = event.durationMS { object["duration_ms"] = durationMS }
+        if let errorKind = event.errorKind { object["error_kind"] = errorKind }
+        if let tokens = event.tokens {
+            object["tokens"] = ["in": tokens.input, "out": tokens.output, "estimated": tokens.estimated]
+        }
+        if let compaction = event.compaction {
+            var payload: [String: Any] = [
+                "kind": compaction.kind,
+                "threshold": compaction.threshold,
+                "tokens_before": compaction.tokensBefore,
+                "tokens_after": compaction.tokensAfter
+            ]
+            if let tailMessages = compaction.tailMessages { payload["tail_messages"] = tailMessages }
+            if let failed = compaction.failed { payload["failed"] = failed }
+            object["compaction"] = payload
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
+        var line = String(decoding: data, as: UTF8.self)
+        line += "\n"
+        let url = timelineURL(for: runID)
+        if let handle = FileHandle(forWritingAtPath: url.path) {
+            defer { try? handle.close() }
+            do {
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data(line.utf8))
+            } catch {
+                return
+            }
+        } else {
+            try? Data(line.utf8).write(to: url, options: .atomic)
+        }
     }
 
     func updateContext(_ packet: AgentContextPacket, for runID: UUID) {

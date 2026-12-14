@@ -297,6 +297,9 @@ struct AgentConversation: Identifiable, Codable, Equatable {
     var selectionAnchor: SelectionAnchor? = nil
     /// Optional conversational plan; absent for ordinary Q&A and old chats.
     var plan: AgentPlan? = nil
+    /// P0 压缩点：非 nil 表示更早的前缀消息已被摘要覆盖；
+    /// `messages` 仍完整保留供 UI 展示，模型侧按 coveredMessageCount 重建上下文。
+    var compaction: AgentConversationCompaction? = nil
 }
 
 struct Citation: Identifiable, Codable, Equatable {

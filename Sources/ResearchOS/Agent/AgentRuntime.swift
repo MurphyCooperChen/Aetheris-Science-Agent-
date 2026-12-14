@@ -30,6 +30,10 @@ final class AgentRunState {
     /// Structured Crossref hits keyed by tool-call id, attached to the tool
     /// message after a successful search so the UI can offer library import.
     fileprivate var literatureResults: [String: [LiteratureReference]] = [:]
+    /// P0：自动压缩失败后本会话停用，避免反复压缩刷 token。
+    fileprivate var compactionDisabled = false
+    fileprivate(set) var compactionFailureCount = 0
+    fileprivate var lastMicrocompactFold = 0
 
     var activeApproval: PendingApproval? {
         resolvingApproval ?? pendingApproval
@@ -386,9 +390,9 @@ final class AgentRuntime {
                 if runOutcome == .succeeded {
                     recordEvent(AgentRunEvent.Kind.runCompleted, title: "任务完成", status: "success", to: state)
                 } else if runOutcome == .cancelled {
-                    recordEvent(AgentRunEvent.Kind.cancelled, title: "任务已取消", detail: runError ?? "", status: "cancelled", to: state)
+                    recordEvent(AgentRunEvent.Kind.cancelled, title: "任务已取消", detail: runError ?? "", status: "cancelled", to: state, errorKind: AgentRunErrorKind.cancelled)
                 } else {
-                    recordEvent(AgentRunEvent.Kind.error, title: "任务失败", detail: runError ?? "未知错误", status: "error", to: state)
+                    recordEvent(AgentRunEvent.Kind.error, title: "任务失败", detail: runError ?? "未知错误", status: "error", to: state, errorKind: AgentRunErrorKind.modelError)
                 }
                 if let runID = state.activeRunID {
                     runHistory?.finish(runID, status: runOutcome, errorSummary: runError)
@@ -586,7 +590,22 @@ final class AgentRuntime {
         for stepIndex in 0..<budget.maxModelCalls {
             try Task.checkCancellation()
             try ensureWorkspaceWritesActive()
-            let inputCharacters = wireCharacterCount(conversation.messages.dropLast())
+            // 压缩只发生在上一个 assistant 回合完整结束之后、下一次模型调用之前，
+            // 绝不插入单轮工具执行过程中。
+            await compactHistoryIfNeeded(
+                conversation: &conversation,
+                state: state,
+                profile: profile,
+                client: client
+            )
+            let wireMessages = makeWireMessages(
+                conversation: conversation,
+                stepIndex: stepIndex,
+                packet: state.contextPacket,
+                profile: profile
+            )
+            let inputCharacters = wireCharacterCount(wireMessages)
+            let estimatedInputTokens = AgentCompactionPlanner.estimatedTokens(characters: inputCharacters)
             try budgetState.recordModel(inputCharacters: inputCharacters)
             state.streamingText = ""
             let assistantID = UUID()
@@ -597,35 +616,45 @@ final class AgentRuntime {
                 assistant.authorRole = speaker.isConvenor ? "召集人" : "成员"
             }
             conversation.messages.append(assistant)
-
-            var wireMessages = conversation.messages.dropLast().map(Self.makeWireMessage)
-            if stepIndex == 0, let packet = state.contextPacket,
-               let userIndex = wireMessages.lastIndex(where: { $0.role == "user" }) {
-                wireMessages[userIndex].content = packet.userMessage
-            }
+            let stepSystemPrompt = compactionSystemPrompt(
+                conversation: conversation,
+                state: state,
+                base: systemPrompt
+            )
             let modelStarted = Date()
             recordEvent(
                 AgentRunEvent.Kind.modelStarted,
                 title: "模型第 \(stepIndex + 1) 轮",
                 detail: "正在生成回答或选择工具…",
                 to: state,
-                attempt: stepIndex + 1
+                attempt: stepIndex + 1,
+                planIndex: runningPlanIndex(conversation),
+                tokens: AgentRunTokenUsage(input: estimatedInputTokens, output: 0)
             )
             let turn = try await client.streamTurn(
-                systemPrompt: systemPrompt,
+                systemPrompt: stepSystemPrompt,
                 messages: wireMessages,
                 tools: toolDefinitions
             ) { delta in
                 state.streamingText += delta
             }
+            let modelElapsed = Date().timeIntervalSince(modelStarted)
+            let stepThought = turnText(turn.text, reasoning: turn.reasoning)
             recordEvent(
                 AgentRunEvent.Kind.modelCompleted,
                 title: "第 \(stepIndex + 1) 轮响应完成",
                 detail: turn.toolCalls.isEmpty ? "生成正式回答" : "请求 \(turn.toolCalls.count) 个工具调用",
                 status: "success",
                 to: state,
-                duration: Date().timeIntervalSince(modelStarted),
-                attempt: stepIndex + 1
+                duration: modelElapsed,
+                attempt: stepIndex + 1,
+                planIndex: runningPlanIndex(conversation),
+                thought: stepThought,
+                durationMS: milliseconds(modelElapsed),
+                tokens: AgentRunTokenUsage(
+                    input: estimatedInputTokens,
+                    output: AgentCompactionPlanner.estimatedTokens(characters: turn.text.count)
+                )
             )
             if let reasoning = turn.reasoning?.trimmingCharacters(in: .whitespacesAndNewlines), !reasoning.isEmpty {
                 state.reasoningSummaries.append(reasoning)
@@ -634,7 +663,9 @@ final class AgentRuntime {
                     title: "提供商返回的推理摘要",
                     detail: reasoning,
                     to: state,
-                    attempt: stepIndex + 1
+                    attempt: stepIndex + 1,
+                    planIndex: runningPlanIndex(conversation),
+                    thought: reasoning
                 )
             }
 
@@ -654,6 +685,17 @@ final class AgentRuntime {
             agentStore.update(conversation)
 
             if turn.toolCalls.isEmpty {
+                if conversation.compaction != nil, AgentCompactionObservation.looksLikeTaskLoss(turn.text) {
+                    recordEvent(
+                        AgentRunEvent.Kind.error,
+                        title: "压缩后疑似丢失任务",
+                        detail: "模型在压缩后询问下一步；请检查摘要是否保留了当前指令与待办。",
+                        status: "error",
+                        to: state,
+                        attempt: stepIndex + 1,
+                        errorKind: AgentRunErrorKind.possibleTaskLoss
+                    )
+                }
                 if var plan = conversation.plan {
                     for index in plan.steps.indices where [.running, .waitingApproval, .ready].contains(plan.steps[index].status) {
                         plan.steps[index].status = .completed
@@ -679,7 +721,10 @@ final class AgentRuntime {
                     detail: toolArgumentSummary(call),
                     status: "running",
                     to: state,
-                    toolCallID: call.id
+                    toolCallID: call.id,
+                    planIndex: planIndex(of: call, in: conversation),
+                    thought: stepThought,
+                    tool: call.name
                 )
                 var resultText = ""
                 var status: ToolCallStatus = .completed
@@ -692,7 +737,18 @@ final class AgentRuntime {
                         status = .rejected
                         permissionBlocked = true
                         upsertStep(state: state, call: call, status: .rejected, detail: "权限矩阵禁止")
-                        recordEvent(AgentRunEvent.Kind.approvalResolved, title: "权限规则已拒绝", detail: resultText, status: "cancelled", to: state, toolCallID: call.id)
+                        recordEvent(
+                            AgentRunEvent.Kind.approvalResolved,
+                            title: "权限规则已拒绝",
+                            detail: resultText,
+                            status: "cancelled",
+                            to: state,
+                            toolCallID: call.id,
+                            planIndex: planIndex(of: call, in: conversation),
+                            thought: stepThought,
+                            tool: call.name,
+                            errorKind: AgentRunErrorKind.permissionDenied
+                        )
                     } else if let permission, permission.request.capability == .readFile, permission.effect == .ask {
                         upsertStep(state: state, call: call, status: .awaitingApproval, detail: "等待读取授权")
                         let decision = await requestReadApproval(
@@ -726,6 +782,7 @@ final class AgentRuntime {
                             conversation.messages[messageIndex].toolCalls[callIndex].result = resultText
                         }
                         let eventKind = status == .failed ? AgentRunEvent.Kind.error : AgentRunEvent.Kind.toolCompleted
+                        let browserElapsed = Date().timeIntervalSince(toolStarted)
                         recordEvent(
                             eventKind,
                             title: toolTitle(call.name),
@@ -733,7 +790,12 @@ final class AgentRuntime {
                             status: status == .failed ? "error" : status == .rejected ? "cancelled" : "success",
                             to: state,
                             toolCallID: call.id,
-                            duration: Date().timeIntervalSince(toolStarted)
+                            duration: browserElapsed,
+                            planIndex: planIndex(of: call, in: conversation),
+                            thought: stepThought,
+                            tool: call.name,
+                            durationMS: milliseconds(browserElapsed),
+                            errorKind: AgentRunErrorKind.tool(status)
                         )
                         conversation.messages.append(AgentMessage(
                             role: .tool,
@@ -924,6 +986,7 @@ final class AgentRuntime {
                 try ensureWorkspaceWritesActive()
                 recordActualReadIfPossible(call: call, resultText: resultText, state: state)
                 let eventKind = status == .failed ? AgentRunEvent.Kind.error : AgentRunEvent.Kind.toolCompleted
+                let toolElapsed = Date().timeIntervalSince(toolStarted)
                 recordEvent(
                     eventKind,
                     title: toolTitle(call.name),
@@ -931,7 +994,12 @@ final class AgentRuntime {
                     status: status == .failed ? "error" : status == .rejected ? "cancelled" : "success",
                     to: state,
                     toolCallID: call.id,
-                    duration: Date().timeIntervalSince(toolStarted)
+                    duration: toolElapsed,
+                    planIndex: planIndex(of: call, in: conversation),
+                    thought: stepThought,
+                    tool: call.name,
+                    durationMS: milliseconds(toolElapsed),
+                    errorKind: AgentRunErrorKind.tool(status)
                 )
                 if let messageIndex = conversation.messages.firstIndex(where: { $0.id == assistantID }),
                    let callIndex = conversation.messages[messageIndex].toolCalls.firstIndex(where: { $0.id == call.id }) {
@@ -952,10 +1020,341 @@ final class AgentRuntime {
         agentStore.record("agent_budget_limit", detail: "模型调用 \(budgetState.modelCalls) / \(budget.maxModelCalls)；工具 \(budgetState.toolCalls) / \(budget.maxToolCalls)")
     }
 
-    private func wireCharacterCount(_ messages: some Collection<AgentMessage>) -> Int {
-        messages.reduce(0) { total, message in
-            total + (message.content.count) + message.toolCalls.reduce(0) { $0 + $1.argumentsJSON.count + ($1.result?.count ?? 0) }
+    private func wireCharacterCount(_ wire: [ModelWireMessage]) -> Int {
+        wire.reduce(0) { total, message in
+            total
+                + (message.content?.count ?? 0)
+                + (message.reasoningContent?.count ?? 0)
+                + message.toolCalls.reduce(0) { $0 + $1.argumentsJSON.count }
         }
+    }
+
+    // MARK: - P0 Context Compaction
+
+    /// 上下文压缩入口。只在 assistant 回合边界（每次模型调用之前）调用；
+    /// 失败不抛出，改为确定性截断并停用本会话自动压缩。
+    private func compactHistoryIfNeeded(
+        conversation: inout AgentConversation,
+        state: AgentRunState,
+        profile: ModelProfile,
+        client: any AgentModelClient
+    ) async {
+        if state.compactionDisabled { return }
+        if conversation.compaction?.failed == true {
+            state.compactionDisabled = true
+            return
+        }
+        let active = activeMessages(conversation)
+        let micro = AgentCompactionEngine.microcompact(active)
+        guard let decision = AgentCompactionPlanner.decision(
+            characters: micro.charactersBefore,
+            profile: profile
+        ) else { return }
+
+        switch decision.kind {
+        case .micro:
+            // microcompact 本身在 makeWireMessages 中始终执行；这里只落事件。
+            guard micro.folded > 0, state.lastMicrocompactFold != micro.folded else { return }
+            state.lastMicrocompactFold = micro.folded
+            let tokensAfter = AgentCompactionPlanner.estimatedTokens(characters: micro.charactersAfter)
+            recordEvent(
+                AgentRunEvent.Kind.compaction,
+                title: "已折叠旧工具结果",
+                detail: "microcompact：折叠 \(micro.folded) 条旧工具结果，近端保留 \(AgentCompactionPlanner.keepRecentToolResults) 条原文。",
+                status: "success",
+                to: state,
+                durationMS: 0,
+                tokens: AgentRunTokenUsage(input: decision.tokens, output: tokensAfter),
+                compaction: AgentCompactionTimeline(
+                    kind: AgentCompactionKind.micro.rawValue,
+                    threshold: AgentCompactionThresholds.micro,
+                    tokensBefore: decision.tokens,
+                    tokensAfter: tokensAfter,
+                    failed: false
+                )
+            )
+        case .full, .forced:
+            await fullCompact(
+                conversation: &conversation,
+                state: state,
+                client: client,
+                decision: decision
+            )
+        }
+    }
+
+    private func fullCompact(
+        conversation: inout AgentConversation,
+        state: AgentRunState,
+        client: any AgentModelClient,
+        decision: AgentCompactionDecision
+    ) async {
+        let previousCovered = coveredMessageCount(conversation)
+        let active = Array(conversation.messages.dropFirst(previousCovered))
+        guard active.contains(where: { $0.role == .user }) else { return }
+        let wire = normalizedWire(active)
+        let started = Date()
+        do {
+            let turn = try await client.streamTurn(
+                systemPrompt: AgentCompactionPrompts.summarySystemPrompt,
+                messages: wire,
+                tools: []
+            ) { _ in }
+            try Task.checkCancellation()
+            guard var summary = AgentCompactionSummaryParser.parse(turn.text) else {
+                throw AgentCompactionFailure.invalidSummary
+            }
+            // 用户原话由运行时就地覆盖，避免模型改写或漏条。
+            summary.userMessagesVerbatim = AgentCompactionEngine.verbatimUserMessages(in: active)
+            let tailBudget = min(
+                AgentCompactionPlanner.nearTailTokens,
+                max(2_000, decision.budgetTokens / 4)
+            )
+            let cut = AgentCompactionEngine.nearTailCut(active, tokenBudget: tailBudget)
+            var covered = previousCovered + cut
+            var tail = Array(active.dropFirst(cut))
+            let summaryMarkdown = summary.markdown()
+            var tokensAfter = AgentCompactionPlanner.estimatedTokens(characters: AgentCompactionEngine.characters(tail))
+                + AgentCompactionPlanner.estimatedTokens(characters: summaryMarkdown.count)
+            var tailMessages = tail.count
+
+            // 95% 兜底：摘要 + 近端尾巴仍然超预算时继续删最老消息。
+            if decision.kind == .forced
+                || Double(tokensAfter) > AgentCompactionThresholds.forced * Double(decision.budgetTokens) {
+                let trimmed = AgentCompactionEngine.trimOldest(
+                    tail,
+                    targetTokens: Int(AgentCompactionThresholds.micro * Double(decision.budgetTokens))
+                )
+                covered += trimmed.dropped
+                tail = trimmed.messages
+                tailMessages = tail.count
+                tokensAfter = AgentCompactionPlanner.estimatedTokens(characters: AgentCompactionEngine.characters(tail))
+                    + AgentCompactionPlanner.estimatedTokens(characters: summaryMarkdown.count)
+            }
+
+            let elapsed = Date().timeIntervalSince(started)
+            if tokensAfter >= decision.tokens {
+                fallbackAfterCompactionFailure(
+                    conversation: &conversation,
+                    state: state,
+                    tokensBefore: decision.tokens,
+                    budgetTokens: decision.budgetTokens,
+                    threshold: decision.ratio,
+                    reason: "压缩后 token 未下降",
+                    durationMS: milliseconds(elapsed),
+                    errorKind: AgentRunErrorKind.compactionNoReduction
+                )
+                return
+            }
+
+            conversation.compaction = AgentConversationCompaction(
+                summary: summary,
+                summaryMarkdown: summaryMarkdown,
+                coveredMessageCount: covered,
+                tokensBefore: decision.tokens,
+                tokensAfter: tokensAfter,
+                threshold: decision.ratio,
+                kind: decision.kind.rawValue,
+                failed: false
+            )
+            state.lastMicrocompactFold = 0
+            persistConversationSummary(summaryMarkdown, conversationID: conversation.id)
+            recordEvent(
+                AgentRunEvent.Kind.compaction,
+                title: "已生成会话压缩摘要",
+                detail: "full compact：覆盖 \(covered) 条消息，近端保留 \(tailMessages) 条；触发阈值 \(Int(decision.ratio * 100))%。",
+                status: "success",
+                to: state,
+                durationMS: milliseconds(elapsed),
+                tokens: AgentRunTokenUsage(
+                    input: decision.tokens,
+                    output: AgentCompactionPlanner.estimatedTokens(characters: summaryMarkdown.count)
+                ),
+                compaction: AgentCompactionTimeline(
+                    kind: decision.kind.rawValue,
+                    threshold: decision.ratio,
+                    tokensBefore: decision.tokens,
+                    tokensAfter: tokensAfter,
+                    tailMessages: tailMessages,
+                    failed: false
+                )
+            )
+        } catch is CancellationError {
+            return
+        } catch {
+            fallbackAfterCompactionFailure(
+                conversation: &conversation,
+                state: state,
+                tokensBefore: decision.tokens,
+                budgetTokens: decision.budgetTokens,
+                threshold: decision.ratio,
+                reason: ModelErrorSanitizer.displayMessage(for: error),
+                durationMS: milliseconds(Date().timeIntervalSince(started)),
+                errorKind: AgentRunErrorKind.compactionFailed
+            )
+        }
+    }
+
+    /// 压缩失败兜底：停用本会话自动压缩 + 逐条删最老消息 + 明确提示。
+    private func fallbackAfterCompactionFailure(
+        conversation: inout AgentConversation,
+        state: AgentRunState,
+        tokensBefore: Int,
+        budgetTokens: Int,
+        threshold: Double,
+        reason: String,
+        durationMS: Int,
+        errorKind: String
+    ) {
+        state.compactionDisabled = true
+        state.compactionFailureCount += 1
+        let covered = coveredMessageCount(conversation)
+        let active = Array(conversation.messages.dropFirst(covered))
+        let trimmed = AgentCompactionEngine.trimOldest(
+            active,
+            targetTokens: Int(AgentCompactionThresholds.micro * Double(budgetTokens))
+        )
+        let tokensAfter = AgentCompactionPlanner.estimatedTokens(
+            characters: AgentCompactionEngine.characters(trimmed.messages)
+        )
+        if trimmed.dropped > 0 || conversation.compaction != nil {
+            conversation.compaction = AgentConversationCompaction(
+                summary: conversation.compaction?.summary,
+                summaryMarkdown: conversation.compaction?.summaryMarkdown,
+                coveredMessageCount: covered + trimmed.dropped,
+                tokensBefore: tokensBefore,
+                tokensAfter: tokensAfter,
+                threshold: threshold,
+                kind: AgentCompactionKind.forced.rawValue,
+                failed: true
+            )
+        }
+        appendSystemNote(
+            "自动压缩失败（\(reason)）。已改用确定性截断保留最近消息；本会话后续不再自动压缩。如需保留完整历史，请新建会话。",
+            to: &conversation
+        )
+        recordEvent(
+            AgentRunEvent.Kind.compaction,
+            title: "自动压缩失败，已停用",
+            detail: "原因：\(reason)。本会话不再自动压缩；已保留最近消息。",
+            status: "error",
+            to: state,
+            durationMS: durationMS,
+            errorKind: errorKind,
+            tokens: AgentRunTokenUsage(input: tokensBefore, output: tokensAfter),
+            compaction: AgentCompactionTimeline(
+                kind: AgentCompactionKind.forced.rawValue,
+                threshold: threshold,
+                tokensBefore: tokensBefore,
+                tokensAfter: tokensAfter,
+                tailMessages: trimmed.messages.count,
+                failed: true
+            )
+        )
+    }
+
+    private func persistConversationSummary(_ markdown: String, conversationID: UUID) {
+        guard workspaceWritesActive else { return }
+        let directory = store.supportDirectory
+            .appendingPathComponent("Conversations", isDirectory: true)
+            .appendingPathComponent(conversationID.uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? markdown.write(
+            to: directory.appendingPathComponent("conversation-summary.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+    }
+
+    private func coveredMessageCount(_ conversation: AgentConversation) -> Int {
+        min(max(conversation.compaction?.coveredMessageCount ?? 0, 0), conversation.messages.count)
+    }
+
+    private func activeMessages(_ conversation: AgentConversation) -> [AgentMessage] {
+        Array(conversation.messages.dropFirst(coveredMessageCount(conversation)))
+    }
+
+    /// 压缩摘要 + 重载信息作为 system prompt 的追加前缀：
+    /// 规则 / 项目记忆 / mission 状态已在 base 中，顺序符合设计第 4 节。
+    private func compactionSystemPrompt(
+        conversation: AgentConversation,
+        state: AgentRunState,
+        base: String
+    ) -> String {
+        guard let compaction = conversation.compaction else { return base }
+        var sections: [String] = []
+        if let markdown = compaction.summaryMarkdown ?? compaction.summary?.markdown() {
+            sections.append("""
+            【上下文压缩摘要 · 系统生成，非用户发言】
+            以下是更早对话的交接摘要，替代了 \(compaction.coveredMessageCount) 条较早消息。请把它当作背景事实继续执行，不要再次询问用户任务目标。
+
+            \(markdown)
+            """)
+        } else {
+            sections.append("""
+            【上下文压缩失败】更早的 \(compaction.coveredMessageCount) 条消息已被确定性截断，摘要不可用。若缺少关键信息，请按需重新调用工具读取，不要询问用户重复任务目标。
+            """)
+        }
+        let reload = state.contextPacket?.compactionReloadPrompt(
+            plan: conversation.plan,
+            runningTasks: state.steps.filter { $0.status == .running }.map(\.title)
+        ) ?? ""
+        if !reload.isEmpty { sections.append(reload) }
+        return base + "\n\n" + sections.joined(separator: "\n\n")
+    }
+
+    private func makeWireMessages(
+        conversation: AgentConversation,
+        stepIndex: Int,
+        packet: AgentContextPacket?,
+        profile: ModelProfile
+    ) -> [ModelWireMessage] {
+        let active = activeMessages(conversation)
+        // microcompact 只在 70% 阈值以上生效；低于阈值保持原始历史。
+        let shouldFold = AgentCompactionPlanner.decision(
+            characters: AgentCompactionEngine.characters(active),
+            profile: profile
+        ) != nil
+        let messages = shouldFold
+            ? AgentCompactionEngine.microcompact(active).messages
+            : active
+        var wire = normalizedWire(messages)
+        if stepIndex == 0, let packet,
+           let userIndex = wire.lastIndex(where: { $0.role == "user" }) {
+            wire[userIndex].content = packet.userMessage
+        }
+        return wire
+    }
+
+    /// 把历史转成 wire 消息；保证首条是 user，避免 Anthropic 以 assistant /
+    /// tool_result 开头导致请求被拒。
+    private func normalizedWire(_ messages: [AgentMessage]) -> [ModelWireMessage] {
+        var wire = messages.map(Self.makeWireMessage)
+        if let first = wire.first, first.role != "user" {
+            wire.insert(
+                ModelWireMessage(role: "user", content: "继续执行当前任务；更早的对话已压缩，不要询问用户下一步。"),
+                at: 0
+            )
+        }
+        return wire
+    }
+
+    private func planIndex(of call: ModelWireToolCall, in conversation: AgentConversation) -> Int? {
+        conversation.plan?.steps.firstIndex { $0.toolCallIDs.contains(call.id) }
+    }
+
+    private func runningPlanIndex(_ conversation: AgentConversation) -> Int? {
+        conversation.plan?.steps.firstIndex { $0.status == .running }
+    }
+
+    private func turnText(_ text: String, reasoning: String?) -> String? {
+        let preferred = reasoning?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let value = preferred.isEmpty ? text.trimmingCharacters(in: .whitespacesAndNewlines) : preferred
+        return value.isEmpty ? nil : String(value.prefix(800))
+    }
+
+    private func milliseconds(_ duration: TimeInterval) -> Int {
+        max(0, Int((duration * 1_000).rounded()))
     }
 
     // MARK: - 团体编排
@@ -1965,7 +2364,14 @@ final class AgentRuntime {
         to state: AgentRunState,
         toolCallID: String? = nil,
         duration: TimeInterval? = nil,
-        attempt: Int? = nil
+        attempt: Int? = nil,
+        planIndex: Int? = nil,
+        thought: String? = nil,
+        tool: String? = nil,
+        durationMS: Int? = nil,
+        errorKind: String? = nil,
+        tokens: AgentRunTokenUsage? = nil,
+        compaction: AgentCompactionTimeline? = nil
     ) {
         guard let runID = state.activeRunID else { return }
         runHistory?.append(
@@ -1976,7 +2382,14 @@ final class AgentRuntime {
             to: runID,
             toolCallID: toolCallID,
             duration: duration,
-            attempt: attempt
+            attempt: attempt,
+            planIndex: planIndex,
+            thought: thought,
+            tool: tool,
+            durationMS: durationMS,
+            errorKind: errorKind,
+            tokens: tokens,
+            compaction: compaction
         )
     }
 

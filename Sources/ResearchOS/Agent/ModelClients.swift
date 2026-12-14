@@ -442,10 +442,13 @@ final class OpenAICompatibleClient: AgentModelClient {
         var body: [String: Any] = [
             "model": profile.modelID,
             "messages": payloadMessages,
-            "tools": toolPayload,
-            "tool_choice": "auto",
             "stream": true
         ]
+        // 压缩摘要调用不带工具；空 tools + tool_choice 会被部分上游拒绝。
+        if !toolPayload.isEmpty {
+            body["tools"] = toolPayload
+            body["tool_choice"] = "auto"
+        }
         if profile.reasoningKind == .deepseek,
            let effort = profile.reasoningEffort, let apiValue = effort.apiReasoningValue {
             // 上游仅接受 high/max；界面的更多档位另用于上下文与工具步数预算。
@@ -599,14 +602,18 @@ final class AnthropicClient: AgentModelClient {
             let schema = (try? JSONSerialization.jsonObject(with: Data(tool.parametersJSON.utf8))) ?? [:]
             return ["name": tool.name, "description": tool.description, "input_schema": schema]
         }
-        return [
+        var body: [String: Any] = [
             "model": profile.modelID,
             "max_tokens": 4096,
             "system": systemPrompt,
             "messages": payload,
-            "tools": toolPayload,
             "stream": true
         ]
+        // 压缩摘要调用不带工具；空 tools 数组不发送。
+        if !toolPayload.isEmpty {
+            body["tools"] = toolPayload
+        }
+        return body
     }
 
     func stream(

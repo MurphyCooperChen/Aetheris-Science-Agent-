@@ -283,6 +283,38 @@ enum AgentContextBuilder {
     }
 }
 
+extension AgentContextPacket {
+    /// P0 压后重载钩子：只重建确定性状态，摘要负责叙事，磁盘和运行态负责事实。
+    /// 规则 / PROJECT_MEMORY.md / mission 状态已在本轮 systemPrompt 中，
+    /// 这里按设计顺序补「当前计划 → 最近读取的资源 → 在跑任务」。
+    /// AGENTS.md 全局层在 P3 接入，本批不注入。
+    func compactionReloadPrompt(
+        plan: AgentPlan?,
+        runningTasks: [String],
+        maxReads: Int = 5
+    ) -> String {
+        var lines: [String] = []
+        if let plan, !plan.steps.isEmpty {
+            lines.append("当前计划（写盘状态）：")
+            for (index, step) in plan.steps.enumerated() {
+                lines.append("- [\(index)] \(step.status.rawValue)：\(step.title)")
+            }
+        }
+        if !reads.isEmpty {
+            lines.append("最近读取的资源（仅路径与摘要）：")
+            for read in reads.suffix(maxReads) {
+                let locator = read.source?.locator.map { "（\($0)）" } ?? ""
+                lines.append("- \(read.title)\(locator)：\(String(read.detail.prefix(160)))")
+            }
+        }
+        if !runningTasks.isEmpty {
+            lines.append("在跑任务：")
+            lines.append(contentsOf: runningTasks.prefix(10).map { "- \($0)" })
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 struct CanvasContextReference: Identifiable, Codable, Equatable {
     var id = UUID()
     var title: String
