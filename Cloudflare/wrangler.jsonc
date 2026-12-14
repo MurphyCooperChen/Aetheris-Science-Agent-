@@ -1,0 +1,38 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "aetheris-api",
+  "main": "src/index.js",
+  "compatibility_date": "2025-11-01",
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "RELAY_MODE": "beta",
+    "UPSTREAM_BASE_URL": "",
+    "APP_ORIGIN": "null",
+    "ALLOWED_MODELS": "mimo-v2.6-flash,deepseek-flash,deepseek-v4-pro",
+    "DEEPSEEK_BASE_URL": "https://api.deepseek.com/v1",
+    "SIGNUP_CREDITS": 0,
+    "CREDITS_PER_1K_TOKENS": 1,
+    "PRICE_MULTIPLIER": 1.25,
+    "CREDITS_PER_CNY": 100,
+    // Non-secret example only. Replace with the operator's actual upstream
+    // CNY list prices, or use "{}" to keep legacy total-token pricing.
+    "MODEL_PRICING_JSON": "{}",
+    "RELAY_RESERVE_CREDITS": 10
+  },
+  "kv_namespaces": [
+    {
+      "binding": "AETHERIS_KV",
+      "id": "REDACTED_KV_NAMESPACE_ID"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "AETHERIS_DB",
+      "database_name": "aetheris-identity",
+      "database_id": "REPLACE_WITH_AETHERIS_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

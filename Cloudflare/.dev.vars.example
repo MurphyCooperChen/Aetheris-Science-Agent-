@@ -1,0 +1,22 @@
+# Copy to .dev.vars and replace placeholders locally. Never commit .dev.vars.
+ADMIN_TOKEN=replace_with_a_long_random_admin_token
+UPSTREAM_BASE_URL=https://api.example.com/v1
+UPSTREAM_API_KEY=replace_with_upstream_api_key
+# Use independent long random values in local development and production.
+AETHERIS_PASSWORD_PEPPER=replace_with_local_password_pepper
+AETHERIS_FINGERPRINT_PEPPER=replace_with_local_fingerprint_pepper
+
+# Optional local overrides. Production PBKDF2 default/max is 100000.
+# Cloudflare WebCrypto rejects higher iterations; use 1000 for fast local tests.
+PBKDF2_ITERATIONS=100000
+RELAY_MODE=closed
+APP_ORIGIN=null
+ALLOWED_MODELS=
+SIGNUP_CREDITS=0
+CREDITS_PER_1K_TOKENS=1
+PRICE_MULTIPLIER=1.25
+CREDITS_PER_CNY=100
+# Non-secret JSON. Example structure (not a claim about current vendor prices):
+# MODEL_PRICING_JSON='{"deepseek-flash":{"inputCNYPerMillion":1,"outputCNYPerMillion":2}}'
+MODEL_PRICING_JSON='{}'
+RELAY_RESERVE_CREDITS=10
