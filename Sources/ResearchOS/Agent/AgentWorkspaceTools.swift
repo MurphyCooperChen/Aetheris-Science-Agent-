@@ -128,14 +128,112 @@ struct AgentWorkspaceTools {
     let rootURL: URL
     var writeGate: WorkspaceWriteGate?
     var maxReadBytes = 512_000
-    var maxResults = 200
+    var maxResults = AgentToolCatalog.maximumSearchResults
+    /// 逐 URL 读取授权（Codex 新循环注入）。nil = 沿用旧循环的调用前统一审批。
+    /// 返回 false 时：目录条目不展示、递归搜索不读取、单文件读取直接拒绝。
+    var readPathAllowed: ((String) -> Bool)?
+
+    struct ReadAccessPlan {
+        var askPaths: [String] = []
+        var deniedPaths: [String] = []
+    }
+
+    /// 递归搜索前的权限盘点：只遍历目录元数据，不读取文件内容。
+    /// 调用方据此对 ask 路径做一次范围审批，deny 路径由 readPathAllowed 过滤。
+    func readAccessPlan(
+        directoryReference: String,
+        decision: (String) -> AgentPermissionEffect
+    ) throws -> ReadAccessPlan {
+        let root = try resolveDirectory(directoryReference, mustExist: true)
+        let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        )
+        var plan = ReadAccessPlan()
+        func inspect(_ url: URL) {
+            for path in authorizationPaths(for: url) {
+                switch decision(path) {
+                case .deny: plan.deniedPaths.append(path)
+                case .ask: plan.askPaths.append(path)
+                case .allowWithoutPrompt: break
+                }
+            }
+        }
+        inspect(root)
+        while let url = enumerator?.nextObject() as? URL {
+            try ensureNotEscaping(url)
+            inspect(url)
+        }
+        // 只询问最浅层的 ask 根；其内部更具体的 deny 仍由逐文件决策保留。
+        plan.askPaths = plan.askPaths.sorted {
+            $0.split(separator: "/").count < $1.split(separator: "/").count
+        }
+        var topmost: [String] = []
+        for path in plan.askPaths where !topmost.contains(where: { Self.isPath(path, within: $0) }) {
+            topmost.append(path)
+        }
+        plan.askPaths = topmost
+        return plan
+    }
+
+    static func isPath(_ path: String, within ancestor: String) -> Bool {
+        let normalized = normalizePermissionPath(ancestor)
+        let candidate = normalizePermissionPath(path)
+        if normalized == "." { return true }
+        return candidate == normalized || candidate.hasPrefix(normalized + "/")
+    }
+
+    static func normalizePermissionPath(_ path: String) -> String {
+        var value = path
+        while value.hasPrefix("./") { value.removeFirst(2) }
+        value = value.replacingOccurrences(of: "/+", with: "/", options: .regularExpression)
+        if value.count > 1, value.hasSuffix("/") { value.removeLast() }
+        return value.isEmpty ? "." : value
+    }
+
+    private func canRead(_ url: URL) -> Bool {
+        guard let readPathAllowed else { return true }
+        let paths = authorizationPaths(for: url)
+        return paths.allSatisfy { readPathAllowed($0) }
+    }
+
+    /// 供宿主在真正读取前对 logical/realpath 两个授权位置补做 ask/deny 判定。
+    func authorizationPathsForItem(reference: String, isDirectory: Bool) throws -> [String] {
+        let url: URL
+        if isDirectory {
+            url = try resolveDirectory(reference, mustExist: true)
+        } else {
+            url = try resolveFile(reference, mustExist: true)
+        }
+        return authorizationPaths(for: url)
+    }
+
+    /// 同时检查逻辑相对路径与 realpath 后路径，防止符号链接借道授权目录。
+    private func authorizationPaths(for url: URL) -> [String] {
+        let canonicalRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        let logical = relativePath(url.standardizedFileURL)
+        let resolvedPath = resolved.path
+        let rootPath = canonicalRoot.path
+        let canonicalRelative: String
+        if resolvedPath == rootPath {
+            canonicalRelative = "."
+        } else if resolvedPath.hasPrefix(rootPath + "/") {
+            canonicalRelative = String(resolvedPath.dropFirst(rootPath.count + 1))
+        } else {
+            canonicalRelative = logical
+        }
+        return Array(Set([logical, canonicalRelative]))
+    }
 
     static let reservedFiles: Set<String> = [
         "workspace.json", "agent-workspace.json", "papers.json", "missions.json",
         "workflows.json", "run-history.json", "recent-workspaces.json"
     ]
     static let reservedDirectories: Set<String> = [
-        ".labcrew", "Papers", "Datasets", "Missions", "WorkflowRuns", "Runs"
+        ".labcrew", "Papers", "Datasets", "Missions", "WorkflowRuns", "Runs",
+        CodexThreadStore.directoryName,
     ]
 
     func listDirectory(arguments: [String: Any]) throws -> String {
@@ -145,8 +243,10 @@ struct AgentWorkspaceTools {
             includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         )
-        let rows = try values.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-            .prefix(maxResults)
+        let sortedValues = try values.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        let visibleValues = sortedValues.filter { canRead($0) }
+        let rows = try visibleValues
+            .prefix(AgentToolCatalog.maximumSearchResults)
             .map { url -> String in
                 let resource = try url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .isSymbolicLinkKey])
                 let suffix = resource.isDirectory == true ? "/" : ""
@@ -155,11 +255,17 @@ struct AgentWorkspaceTools {
                 return "- \(url.lastPathComponent)\(suffix)\(size)\(link)"
             }
         let relative = relativePath(directory)
-        return "目录：\(relative)\n" + (rows.isEmpty ? "（空目录）" : rows.joined(separator: "\n"))
+        let omission = visibleValues.count > AgentToolCatalog.maximumSearchResults
+            ? "\n[仅显示前 \(AgentToolCatalog.maximumSearchResults) 项，共 \(visibleValues.count) 项；请用 path 进入子目录。]"
+            : ""
+        return "目录：\(relative)\n" + (rows.isEmpty ? "（空目录）" : rows.joined(separator: "\n")) + omission
     }
 
     func readFile(arguments: [String: Any]) throws -> String {
         let file = try resolveFile(arguments["path"] as? String ?? "", mustExist: true)
+        guard canRead(file) else {
+            throw ResearchToolError.notAuthorized("权限矩阵禁止读取：\(relativePath(file))")
+        }
         let values = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true else { throw ResearchToolError.invalidArguments("只能读取普通文件") }
         let size = values.fileSize ?? 0
@@ -178,7 +284,7 @@ struct AgentWorkspaceTools {
         let lines = text.components(separatedBy: "\n")
         let start = startLine - 1
         guard start < lines.count else {
-            return "\(relativePath(file)) 共 \(lines.count) 行；请求从第 \(startLine) 行开始，超出范围。"
+            return AgentObservationBudget.outOfRange(kind: "起始行", requested: startLine, total: lines.count, unit: "行")
         }
         let selected = lines[start..<min(lines.count, start + maxLines)]
         let numbered = selected.enumerated().map { index, line in
@@ -203,14 +309,21 @@ struct AgentWorkspaceTools {
         var matches: [String] = []
         while let url = enumerator?.nextObject() as? URL {
             try ensureNotEscaping(url)
+            if !canRead(url) {
+                if url.hasDirectoryPath { enumerator?.skipDescendants() }
+                continue
+            }
             if url.hasDirectoryPath { continue }
             let relative = relativePath(url, relativeTo: root)
             if regex.firstMatch(in: relative, range: NSRange(relative.startIndex..., in: relative)) != nil {
                 matches.append(relative)
-                if matches.count >= maxResults { break }
+                if matches.count >= AgentToolCatalog.maximumSearchResults { break }
             }
         }
-        return matches.isEmpty ? "没有匹配 \(pattern) 的文件。" : matches.prefix(maxResults).joined(separator: "\n")
+        return matches.isEmpty
+            ? AgentObservationBudget.emptyState("没有匹配 \(pattern) 的文件")
+            : matches.prefix(AgentToolCatalog.maximumSearchResults).joined(separator: "\n")
+                + (matches.count >= AgentToolCatalog.maximumSearchResults ? "\n[达到 \(AgentToolCatalog.maximumSearchResults) 条匹配上限，可能还有更多结果；请细化 pattern/path。]" : "")
     }
 
     func grep(arguments: [String: Any]) throws -> String {
@@ -231,6 +344,10 @@ struct AgentWorkspaceTools {
         var filesSearched = 0
         while let url = enumerator?.nextObject() as? URL {
             try ensureNotEscaping(url)
+            if !canRead(url) {
+                if url.hasDirectoryPath { enumerator?.skipDescendants() }
+                continue
+            }
             let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
             guard values.isRegularFile == true, (values.fileSize ?? 0) <= maxReadBytes else { continue }
             let searchRelative = relativePath(url, relativeTo: root)
@@ -245,12 +362,14 @@ struct AgentWorkspaceTools {
                 let range = NSRange(line.startIndex..., in: line)
                 guard regex.firstMatch(in: line, range: range) != nil else { continue }
                 output.append("\(relative):\(index + 1):\(line.prefix(500))")
-                if output.count >= maxResults {
-                    return output.joined(separator: "\n") + "\n[达到 \(maxResults) 条匹配上限，请缩小 pattern/path。]"
+                if output.count >= AgentToolCatalog.maximumSearchResults {
+                    return output.joined(separator: "\n") + "\n[达到 \(AgentToolCatalog.maximumSearchResults) 条匹配上限，可能还有更多结果；请缩小 pattern/path。]"
                 }
             }
         }
-        return output.isEmpty ? "在 \(filesSearched) 个文本文件中没有匹配。" : output.joined(separator: "\n")
+        return output.isEmpty
+            ? AgentObservationBudget.emptyState("在 \(filesSearched) 个文本文件中没有匹配；二进制和超过 \(maxReadBytes) bytes 的文件未纳入搜索")
+            : output.joined(separator: "\n")
     }
 
     func proposeWrite(path: String, content: String, callID: String) throws -> AgentWorkspaceToolProposal {
@@ -370,8 +489,8 @@ struct AgentWorkspaceTools {
     }
 
     private func ensureWithinRoot(_ url: URL) throws {
-        let root = rootURL.standardizedFileURL.path
-        let path = url.standardizedFileURL.path
+        let root = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
         guard path == root || path.hasPrefix(root + "/") else {
             throw ResearchToolError.notAuthorized("路径逃逸工作区，已拒绝：\(path)")
         }

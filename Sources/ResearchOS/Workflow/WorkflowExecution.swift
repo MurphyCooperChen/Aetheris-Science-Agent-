@@ -23,7 +23,7 @@ struct WorkflowExecutionContext {
     var executionStore: ResearchExecutionStore?
     var literatureClient: LiteratureSearchClient?
     /// R4 Mission：按节点选择模型；nil 时使用 run 的默认 client。
-    var missionClientProvider: (@MainActor (WorkflowNode) throws -> (any AgentModelClient))?
+    var missionClientProvider: (@MainActor (WorkflowNode) async throws -> (any AgentModelClient))?
     /// R4 Mission：任务级授权。返回 true 时不再弹出逐次审批。
     var missionAuthorizer: (@MainActor (ResearchApprovalKind) -> Bool)?
     var missionDirectory: URL?
@@ -34,6 +34,7 @@ struct WorkflowExecutionContext {
     var missionNetworkForCode = false
     var missionCodeExecutionAllowed = false
     var missionUsageRecorder: (@MainActor (String, Int, Double) -> Void)?
+    var executionConstraints: [String] = []
 
     @MainActor
     func log(_ nodeID: UUID, _ message: String) {
@@ -323,12 +324,105 @@ final class WorkflowExecutionViewModel {
     }
 
     func run(workflow: ResearchWorkflow, runtime: AgentRuntime?, client: (any AgentModelClient)? = nil) {
-        start(workflow: workflow, previousRun: nil, runtime: runtime, client: client)
+        start(
+            workflow: workflow,
+            previousRun: nil,
+            runtime: runtime,
+            client: client,
+            reason: "手动运行"
+        )
     }
 
     func retryFailedNodes(workflow: ResearchWorkflow? = nil, runtime: AgentRuntime? = nil, client: (any AgentModelClient)? = nil) {
         guard let previous = run else { return }
-        start(workflow: workflow ?? previous.workflowSnapshot, previousRun: previous, runtime: runtime, client: client)
+        let graph = workflow ?? previous.workflowSnapshot
+        let targets = previous.nodeStates.compactMap { state -> UUID? in
+            switch state.status {
+            case .failed, .cancelled, .interrupted: return state.nodeID
+            default: return nil
+            }
+        }
+        if !targets.isEmpty,
+           WorkflowRerunPlan(workflow: graph, targetNodeIDs: targets, scope: .failedAndDownstream) != nil {
+            let merged = targets.flatMap { target in
+                WorkflowRerunPlan(workflow: graph, targetNodeID: target, scope: .failedAndDownstream)?.affectedNodeIDs ?? []
+            }
+            let combined = WorkflowRerunPlan(
+                workflow: graph,
+                targetNodeIDs: targets,
+                scope: .failedAndDownstream,
+                affectedOverride: merged
+            )
+            start(
+                workflow: graph,
+                previousRun: previous,
+                runtime: runtime,
+                client: client,
+                reason: "重试失败节点及下游",
+                rerunPlan: combined
+            )
+        } else {
+            start(
+                workflow: graph,
+                previousRun: previous,
+                runtime: runtime,
+                client: client,
+                reason: "重试失败节点及下游"
+            )
+        }
+    }
+
+    /// Failure retry with an explicit confirmation impact set. The caller is
+    /// responsible for presenting the plan; this method never executes when a
+    /// run is already active.
+    func retry(plan: WorkflowRerunPlan, workflow: ResearchWorkflow? = nil, runtime: AgentRuntime?, client: (any AgentModelClient)? = nil) {
+        guard let previous = run else { return }
+        start(
+            workflow: workflow ?? previous.workflowSnapshot,
+            previousRun: previous,
+            runtime: runtime,
+            client: client,
+            reason: "重跑计划：\(plan.scope.rawValue)",
+            rerunPlan: plan
+        )
+    }
+
+    func rerunNode(_ nodeID: UUID, downstream: Bool, workflow: ResearchWorkflow? = nil, runtime: AgentRuntime?, client: (any AgentModelClient)? = nil) -> WorkflowRerunPlan? {
+        let graph = workflow ?? run?.workflowSnapshot
+        guard let graph,
+              let plan = WorkflowRerunPlan(
+                workflow: graph,
+                targetNodeID: nodeID,
+                scope: downstream ? .downstream : .nodeOnly
+              ) else { return nil }
+        retry(plan: plan, workflow: graph, runtime: runtime, client: client)
+        return plan
+    }
+
+    /// Creates a new run linked to the interrupted/failed attempt. This is a
+    /// replay from durable node outputs, not restoration of a live process.
+    @discardableResult
+    func resume(from historicalRunID: UUID, workflow: ResearchWorkflow? = nil, runtime: AgentRuntime? = nil, client: (any AgentModelClient)? = nil) throws -> UUID {
+        let previous = try workflowStore.loadRun(id: historicalRunID)
+        let assessment = WorkflowResumeAssessment.assess(run: previous)
+        guard assessment.canResume else { throw WorkflowResumeError.notResumable(assessment.reason ?? "当前运行不可续跑") }
+        guard !isRunning else { throw WorkflowResumeError.runActive }
+        let newID = UUID()
+        start(
+            workflow: workflow ?? previous.workflowSnapshot,
+            previousRun: previous,
+            runtime: runtime,
+            client: client,
+            replayReason: "从检查点创建关联的新运行：已验证的成功输出可复用，未完成检查点需重新确认。",
+            reason: "resume",
+            newRunID: newID
+        )
+        guard let startedID = run?.id, startedID == newID, isRunning else { throw WorkflowResumeError.runActive }
+        return startedID
+    }
+
+    func canResume(_ run: WorkflowRun) -> Bool {
+        !isRunning && WorkflowResumeAssessment.assess(run: run).canResume
     }
 
     func replay(from historicalRunID: UUID, workflow: ResearchWorkflow? = nil, runtime: AgentRuntime? = nil, client: (any AgentModelClient)? = nil) throws {
@@ -339,7 +433,8 @@ final class WorkflowExecutionViewModel {
             previousRun: previous,
             runtime: runtime,
             client: client,
-            replayReason: "从已完成节点重放：这是新的执行尝试，不是恢复原进程内模型流或检查点等待。"
+            replayReason: "从已完成节点重放：这是新的执行尝试，不是恢复原进程内模型流或检查点等待。",
+            reason: "replay"
         )
     }
 
@@ -348,13 +443,25 @@ final class WorkflowExecutionViewModel {
         previousRun: WorkflowRun?,
         runtime: AgentRuntime?,
         client: (any AgentModelClient)?,
-        replayReason: String? = nil
+        replayReason: String? = nil,
+        reason: String? = nil,
+        newRunID: UUID = UUID(),
+        rerunPlan: WorkflowRerunPlan? = nil
     ) {
         guard !isRunning else { return }
         let issues = validate(workflow, allowsInjectedClient: client != nil)
         guard issues.isEmpty else { return }
+        guard workflowStore.claimWorkflow(workflow.id, runID: newRunID) else { return }
 
-        let run = WorkflowRun(workflow: workflow)
+        let rootID = previousRun?.rootRunID ?? previousRun?.id
+        let run = WorkflowRun(
+            id: newRunID,
+            workflow: workflow,
+            parentRunID: previousRun?.id,
+            rootRunID: rootID,
+            reason: reason,
+            affectedNodeIDs: rerunPlan?.affectedNodeIDs ?? []
+        )
         self.run = run
         activeRunID = run.id
         currentAttempts.removeAll()
@@ -364,12 +471,40 @@ final class WorkflowExecutionViewModel {
         isRunning = true
         task = Task { [weak self] in
             guard let self else { return }
-            await execute(run: run, workflow: workflow, previousRun: previousRun, runtime: runtime, client: client, replayReason: replayReason)
+            defer { self.workflowStore.releaseWorkflow(workflow.id, runID: run.id) }
+            await execute(
+                run: run,
+                workflow: workflow,
+                previousRun: previousRun,
+                runtime: runtime,
+                client: client,
+                replayReason: replayReason,
+                rerunPlan: rerunPlan
+            )
             isRunning = false
         }
     }
 
     func cancel() {
+        if var current = run, current.id == activeRunID {
+            let completed = current.nodeStates.filter { $0.status == .succeeded }
+            let paths = completed.flatMap { state -> [String] in
+                state.outputs.values.compactMap { value in
+                    guard case .fileRefs(let files) = value.payload else { return [String]() }
+                    return files.map(\.relativePath)
+                }.flatMap { $0 }
+            }
+            current.events.append(WorkflowRunEvent(
+                kind: "stop_requested",
+                runID: current.id,
+                parentRunID: current.parentRunID,
+                nodeIDs: completed.map(\.nodeID),
+                relativePaths: Array(Set(paths)).sorted(),
+                detail: "用户请求停止；已完成节点和文件保留，不执行清理"
+            ))
+            run = current
+            workflowStore.recordRun(current)
+        }
         task?.cancel()
         cancellationRequestedNodes.formUnion(nodeTasks.keys)
         cancellationRequestedNodes.formUnion(approvalContinuations.keys)
@@ -583,7 +718,8 @@ final class WorkflowExecutionViewModel {
         previousRun: WorkflowRun?,
         runtime: AgentRuntime?,
         client: (any AgentModelClient)?,
-        replayReason: String? = nil
+        replayReason: String? = nil,
+        rerunPlan: WorkflowRerunPlan? = nil
     ) async {
         var run = initialRun
         guard workspaceWritesActive else {
@@ -594,6 +730,32 @@ final class WorkflowExecutionViewModel {
         run.nodeStates = workflow.nodes.map { WorkflowNodeRunState(nodeID: $0.id, status: .queued) }
         if let replayReason {
             run.error = replayReason
+        }
+        let executionPlan = try? WorkflowExecutionPlan.compile(workflow: workflow)
+        if let executionPlan {
+            run.events.append(WorkflowRunEvent(
+                kind: previousRun == nil ? "run_started" : "run_continued",
+                runID: run.id,
+                parentRunID: run.parentRunID,
+                nodeIDs: rerunPlan?.affectedNodeIDs ?? [],
+                detail: previousRun == nil ? "开始运行" : "从历史运行创建新尝试；仅复用校验通过的成功输出"
+            ))
+            if !executionPlan.constraintsByNode.isEmpty {
+                run.events.append(WorkflowRunEvent(
+                    kind: "constraints_applied",
+                    runID: run.id,
+                    nodeIDs: Array(executionPlan.constraintsByNode.keys),
+                    detail: "已启用 \(executionPlan.constraintsByNode.values.reduce(0) { $0 + $1.count }) 条注释执行约束"
+                ))
+            }
+        } else {
+            run.status = .failed
+            run.error = WorkflowExecutionPlanError.cycle.localizedDescription
+            run.finishedAt = Date()
+            self.run = run
+            workflowStore.recordRun(run)
+            isRunning = false
+            return
         }
         self.run = run
         workflowStore.recordRun(run)
@@ -621,15 +783,84 @@ final class WorkflowExecutionViewModel {
             isRunning = false
             return
         }
-        let levels = WorkflowGraph.topologicalLevels(workflow: workflow) ?? []
+        let compiledPlan = (try? WorkflowExecutionPlan.compile(workflow: workflow))!
+        let levels: [[WorkflowNode]] = compiledPlan.levels.compactMap { ids in
+            let nodes = ids.compactMap { workflow.node($0) }
+            return nodes.isEmpty ? nil : nodes
+        }
         var values: [UUID: [String: WorkflowValue]] = [:]
         var failedNodes = Set<UUID>()
         var skippedNodes = Set<UUID>()
         var conditionSkippedNodes = Set<UUID>()
         var cancelledNodes = Set<UUID>()
         var checkpointStoppedNodes = Set<UUID>()
+        var recomputedNodes = Set<UUID>()
         var cancelled = false
         var stopScheduling = false
+        let affectedIDs = Set(rerunPlan?.affectedNodeIDs ?? [])
+        let isScopedRerun = rerunPlan != nil
+        var invalidatedOutOfScope = Set<UUID>()
+        var blockedByScope = Set<UUID>()
+        if isScopedRerun, let previousRun {
+            for node in workflow.nodes where !affectedIDs.contains(node.id) {
+                if let previous = previousRun.state(for: node.id) {
+                    var preserved = previous
+                    preserved.preservedOutOfScope = true
+                    preserved.cacheHit = false
+                    preserved.detail = "沿用原运行结果（不在本次重跑范围）"
+                    run.upsert(preserved)
+                    if previous.status == .succeeded {
+                        values[node.id] = previous.outputs
+                    }
+                } else {
+                    update(node: node.id, in: &run, status: .skipped, detail: "不在本次重跑范围；原运行无可用状态", finished: true)
+                }
+            }
+
+            var upstreamClosure = Set<UUID>()
+            var stack = Array(affectedIDs)
+            while let current = stack.popLast() {
+                for predecessor in compiledPlan.predecessors(of: current) where !affectedIDs.contains(predecessor) {
+                    if upstreamClosure.insert(predecessor).inserted { stack.append(predecessor) }
+                }
+            }
+            for node in levels.flatMap({ $0 }) where upstreamClosure.contains(node.id) {
+                guard node.kind != "note_approval", node.kind != "report_output" else {
+                    invalidatedOutOfScope.insert(node.id)
+                    continue
+                }
+                guard let previous = previousRun.state(for: node.id), previous.status == .succeeded else { continue }
+                let profile = profile(for: node)
+                let valid = await cacheIsValid(
+                    node: node,
+                    workflow: workflow,
+                    previousRun: previousRun,
+                    values: values,
+                    profile: profile,
+                    recomputedNodes: recomputedNodes
+                )
+                let ancestorsValid = !compiledPlan.predecessors(of: node.id).contains { invalidatedOutOfScope.contains($0) }
+                if valid && ancestorsValid {
+                    let reused = restamp(previous.outputs, runID: run.id, nodeID: node.id)
+                    values[node.id] = reused
+                    var cached = previous
+                    cached.outputs = reused
+                    cached.cacheHit = true
+                    cached.preservedOutOfScope = true
+                    cached.outputOriginRunID = previous.outputOriginRunID ?? previousRun.id
+                    cached.detail = "上游缓存有效 · 未重新执行"
+                    run.upsert(cached)
+                } else {
+                    invalidatedOutOfScope.insert(node.id)
+                    recomputedNodes.insert(node.id)
+                    var invalid = previous
+                    invalid.cacheHit = false
+                    invalid.detail = "上游配置或输入已失效，但不在本次重跑范围；请扩大重跑范围"
+                    run.upsert(invalid)
+                }
+            }
+            self.run = run
+        }
 
         for level in levels {
             if !isCurrentRun(run.id) {
@@ -647,7 +878,20 @@ final class WorkflowExecutionViewModel {
                 if stopScheduling { break }
                 let batch = Array(level[chunk..<min(chunk + 2, level.count)])
                 let executable = batch.filter { node in
-                    let predecessors = workflow.edges.filter { $0.targetNodeID == node.id }.map(\.sourceNodeID)
+                    if isScopedRerun && !affectedIDs.contains(node.id) { return false }
+                    let predecessors = compiledPlan.predecessors(of: node.id)
+                    if isScopedRerun {
+                        let unavailableOutOfScope = predecessors.contains { predecessor in
+                            guard !affectedIDs.contains(predecessor) else { return false }
+                            return invalidatedOutOfScope.contains(predecessor)
+                                || previousRun?.state(for: predecessor)?.status != .succeeded
+                        }
+                        if unavailableOutOfScope {
+                            skip(node.id, detail: "范围外上游缺失或已失效；请把该上游加入重跑范围，未执行此节点", run: &run, skipped: &skippedNodes)
+                            blockedByScope.insert(node.id)
+                            return false
+                        }
+                    }
                     if predecessors.contains(where: { cancelledNodes.contains($0) }) {
                         skip(node.id, detail: "上游节点已取消", run: &run, skipped: &skippedNodes)
                         return false
@@ -691,15 +935,26 @@ final class WorkflowExecutionViewModel {
                         if let previousRun,
                            let previous = previousRun.state(for: node.id),
                            previous.status == .succeeded,
+                           (!isScopedRerun || !affectedIDs.contains(node.id)),
+                           !invalidatedOutOfScope.contains(node.id),
                            node.kind != "note_approval",
                            node.kind != "report_output",
-                           await cacheIsValid(node: node, workflow: workflow, previousRun: previousRun, values: values, profile: profile) {
+                           await cacheIsValid(
+                               node: node,
+                               workflow: workflow,
+                               previousRun: previousRun,
+                               values: values,
+                               profile: profile,
+                               recomputedNodes: recomputedNodes
+                           ) {
                             let reused = restamp(previous.outputs, runID: run.id, nodeID: node.id)
                             values[node.id] = reused
                             var cached = previous
                             cached.inputs = recordInputs(upstream, nodeID: node.id)
                             cached.outputs = reused
                             cached.cacheHit = true
+                            cached.preservedOutOfScope = false
+                            cached.outputOriginRunID = previous.outputOriginRunID ?? previousRun.id
                             cached.cacheKey = cacheKey
                             cached.detail = "缓存命中 · 未重新执行"
                             cached.finishedAt = Date()
@@ -753,13 +1008,15 @@ final class WorkflowExecutionViewModel {
                             missionBrowserController: missionBrowserController,
                             missionBrowserApproval: missionBrowserApproval,
                             missionNetworkForCode: missionNetworkForCode,
-                            missionCodeExecutionAllowed: missionCodeExecutionAllowed
+                            missionCodeExecutionAllowed: missionCodeExecutionAllowed,
+                            executionConstraints: compiledPlan.constraints(for: node.id)
                         )
                         update(node: node.id, in: &run, status: .running, detail: "执行中", started: true)
                         recordInputs(upstream, nodeID: node.id, run: &run)
                         if var state = run.state(for: node.id) {
                             state.cacheHit = false
                             state.cacheKey = cacheKey
+                            state.preservedOutOfScope = false
                             run.upsert(state)
                         }
                         self.run = run
@@ -806,6 +1063,7 @@ final class WorkflowExecutionViewModel {
                             continue
                         }
                         run = self.run ?? run
+                        recomputedNodes.insert(result.0)
                         consume(result: result, run: &run, values: &values, failed: &failedNodes, cancelled: &cancelledNodes)
                         if case .failure(WorkflowExecutionError.checkpointStopped) = result.1 {
                             checkpointStoppedNodes.insert(result.0)
@@ -880,8 +1138,15 @@ final class WorkflowExecutionViewModel {
         } else if !checkpointStoppedNodes.isEmpty && failedNodes.isEmpty {
             run.status = .cancelled
             run.error = "检查点已停止；对应下游已跳过，其他已完成节点与产物已保留"
+        } else if !blockedByScope.isEmpty {
+            run.status = .failed
+            run.error = "范围外上游缺失或已失效；未执行 \(blockedByScope.count) 个目标节点，请扩大重跑范围"
         } else if failedNodes.isEmpty && skippedNodes == conditionSkippedNodes {
             run.status = .succeeded
+            if isScopedRerun {
+                let preservedCount = run.nodeStates.filter(\.preservedOutOfScope).count
+                run.error = "本次影响范围已完成；另有 \(preservedCount) 个范围外节点沿用原运行结果，未在本轮重新执行。"
+            }
         } else {
             run.status = .failed
             run.error = "\(failedNodes.count) 个节点失败；可修复后重跑"
@@ -951,6 +1216,8 @@ final class WorkflowExecutionViewModel {
             update(node: nodeID, in: &run, status: .succeeded, detail: "完成 · \(outputs.values.first?.summary ?? "无输出")", finished: true)
             if var state = run.state(for: nodeID) {
                 state.outputs = outputs
+                state.outputOriginRunID = runID
+                state.preservedOutOfScope = false
                 run.upsert(state)
             }
         case .failure(let error):
@@ -992,9 +1259,12 @@ final class WorkflowExecutionViewModel {
         workflow: ResearchWorkflow,
         previousRun: WorkflowRun,
         values: [UUID: [String: WorkflowValue]],
-        profile: ModelProfile?
+        profile: ModelProfile?,
+        recomputedNodes: Set<UUID>
     ) async -> Bool {
-        guard let previousNode = previousRun.workflowSnapshot.node(node.id),
+        guard previousRun.workflowID == workflow.id,
+              let previousNode = previousRun.workflowSnapshot.node(node.id),
+              previousNode.kind == node.kind,
               previousNode.parameters == node.parameters,
               previousNode.inputs == node.inputs,
               previousNode.outputs == node.outputs else { return false }
@@ -1006,6 +1276,7 @@ final class WorkflowExecutionViewModel {
               previousKey == currentKey else { return false }
         for edge in currentEdges {
             guard let source = workflow.node(edge.sourceNodeID),
+                  !recomputedNodes.contains(source.id),
                   let previousSource = previousRun.state(for: source.id),
                   previousSource.status == .succeeded,
                   let currentValue = values[source.id]?[edge.sourcePortID],
@@ -1036,9 +1307,11 @@ final class WorkflowExecutionViewModel {
             let rows = min(max(node.parameters["max_results"]?.intValue ?? 8, 1), 20)
             parameters["max_results"] = "i:\(rows)"
         }
+        let constraints = (try? WorkflowExecutionPlan.compile(workflow: workflow).constraints(for: node.id)) ?? []
         var object: [String: Any] = [
             "kind": node.kind,
-            "parameters": parameters
+            "parameters": parameters,
+            "executionConstraints": constraints
         ]
         var inputs: [String: String] = [:]
         for edge in workflow.edges where edge.targetNodeID == node.id {
@@ -1177,7 +1450,10 @@ final class WorkflowExecutionViewModel {
     }
 
     private func syncLogs(from run: inout WorkflowRun) {
-        guard let current = self.run else { return }
+        guard let current = self.run, current.id == run.id else { return }
+        if current.events.count > run.events.count {
+            run.events = current.events
+        }
         for state in current.nodeStates where !state.log.isEmpty {
             var destination = run.state(for: state.nodeID) ?? state
             destination.log = state.log
@@ -1282,7 +1558,7 @@ final class WorkflowExecutionViewModel {
 
     /// Mission 模式：任务级授权与按节点模型路由。普通工作流为 nil。
     var missionAuthorization: (@MainActor (ResearchApprovalKind) -> Bool)?
-    var missionClientProvider: (@MainActor (WorkflowNode) throws -> (any AgentModelClient))?
+    var missionClientProvider: (@MainActor (WorkflowNode) async throws -> (any AgentModelClient))?
     var missionDirectory: URL?
     var missionBrowserController: MissionBrowserController?
     var missionBrowserApproval: (@MainActor (BrowserApprovalRequest) async -> Bool?)?

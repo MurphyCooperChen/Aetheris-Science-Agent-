@@ -1,6 +1,20 @@
 import SwiftUI
 import AppKit
 
+/// 发送路由：运行中的会话必须先于 Mission 自动触发处理 steer；
+/// steer 不可用时保留草稿，不能静默丢弃或尝试重启 run。
+enum CodexComposerSendRoute: Equatable {
+    case steer
+    case steerUnavailable
+    case mission
+    case regular
+
+    static func resolve(isRunning: Bool, canSteer: Bool, startsMission: Bool) -> Self {
+        if isRunning { return canSteer ? .steer : .steerUnavailable }
+        return startsMission ? .mission : .regular
+    }
+}
+
 enum CodexMainMode: String, CaseIterable, Identifiable {
     case chat = "对话"
     case canvas = "画布"
@@ -12,10 +26,10 @@ enum CodexMainMode: String, CaseIterable, Identifiable {
 struct CodexWorkspaceView: View {
     var onSwitchWorkspace: ((URL) -> Void)?
 
-    @Environment(WorkspaceStore.self) private var store
+    @Environment(WorkspaceStore.self) var store
     @Environment(AgentStore.self) private var agentStore
     @Environment(AgentRunHistoryStore.self) private var runHistory
-    @Environment(WorkflowStore.self) private var workflowStore
+    @Environment(WorkflowStore.self) var workflowStore
     @Environment(WorkspaceManager.self) private var workspaceManager
     @Environment(WindowManager.self) private var windows
 
@@ -23,6 +37,8 @@ struct CodexWorkspaceView: View {
     @State var selectedPaperIDs: Set<UUID> = []
     @State var selectedDatasetIDs: Set<UUID> = []
     @State var prompt = ""
+    /// 新建 Mission 后等待其规划出 workflowID；一旦生成自动打开画布。
+    @State var pendingAutoOpenCanvasMissionID: UUID?
     /// Canvas references are drafts per conversation. Switching conversations
     /// must never leak a node report into another chat's preflight packet.
     @State var draftCanvasReferences: [UUID: [CanvasContextReference]] = [:]
@@ -38,10 +54,26 @@ struct CodexWorkspaceView: View {
     @State var showingResourcePicker = false
     @State var showingResources = false
     @State var showingSearch = false
+    @State var globalSearchQuery = ""
     @State var showingTeams = false
     @State var showingWorkflowUnavailable = false
     @State var citationTarget: CitationTarget?
     @State var artifactPreview: MissionArtifactPreviewRequest?
+    @State var missionStartRequest: MissionStartRequest?
+    @State var missionInterrupt: InterruptImpact?
+    @State var showingFileBrowser = false
+    /// 无 Mission 的普通对话也需要能看到 Agent 浏览器（登录知网/过验证码）。
+    @State var showingAgentBrowser = false
+    @State var showingRoadmap = false
+    @State var workflowStopConfirmation: WorkflowStopConfirmation?
+    @State var artifactVersionRequest: MissionArtifactVersionRequest?
+    @State var searchResults: [GlobalSearchResult] = []
+    @State var searchDebounceToken: UUID?
+    /// Query whose results are currently displayed; used to drop stale hits.
+    @State var lastSearchedQuery = ""
+    /// True while a debounced/background search for `globalSearchQuery` is
+    /// pending, so the UI can show "搜索中" instead of the previous hits.
+    @State var searchInFlight = false
     @State var runtime: AgentRuntime?
     @State var workflowExecution: WorkflowExecutionViewModel?
     @State var updateManager = AppUpdateManager()
@@ -55,10 +87,13 @@ struct CodexWorkspaceView: View {
     @State var researchDeliverables = MissionDeliverableSelection()
     @State var missionPanelTab: MissionWorkspaceTab = .summary
     @State var missionPanelExpanded = false
+    @State var missionPanelWidth: CGFloat = 360
+    @State var missionWindowController: MissionWorkspaceWindowController?
     @State var missionSidePrompt = ""
     @State var latestMissionContextPacket: AgentContextPacket?
     @State var pendingSelectionAnchor: SelectionAnchor?
     @State var activeWorkflow: ResearchWorkflow?
+    @State var pendingFocusedCanvasNodeID: UUID?
     @State var didApplyLaunchMode = false
     @State var showingWorkflowTemplates = false
     @State var workflowPendingDeletion: ResearchWorkflow?
@@ -102,7 +137,7 @@ struct CodexWorkspaceView: View {
         )
     }
 
-    private var selectedProject: ResearchProject? {
+    var selectedProject: ResearchProject? {
         store.projects.first { $0.id == selectedProjectID }
     }
 
@@ -130,9 +165,18 @@ struct CodexWorkspaceView: View {
         runtime?.runs.values.compactMap(\.pendingApproval) ?? []
     }
 
+    private var forcedUpdateManifest: AppReleaseManifest? {
+        updateManager.forcedManifest
+    }
+
     private var workspacePresentation: some View {
         workspaceLayout
         .background(CodexTheme.background)
+        .overlay {
+            if let manifest = forcedUpdateManifest {
+                ForcedUpdateBlockingView(manifest: manifest, updateManager: updateManager)
+            }
+        }
         .preferredColorScheme(store.settings.appearance.colorScheme)
         .tint(CodexTheme.accent)
         .environment(\.labCrewThemeRefresh, themeRefresh)
@@ -159,6 +203,7 @@ struct CodexWorkspaceView: View {
         }
         .modifier(WorkspaceCoreSheetsModifier(
             cloudAccount: cloudAccount,
+            runtime: runtime,
             showingSettings: $showingSettings,
             nameRequest: $nameRequest,
             canvasReferenceTarget: $canvasReferenceTarget,
@@ -201,7 +246,19 @@ struct CodexWorkspaceView: View {
     }
 
     var body: some View {
-        workspacePresentation
+        // Keep the sheet/alert expression separate from notification and
+        // observation modifiers; otherwise this large view exceeds Swift's
+        // expression type-checking budget.
+        let base = workspacePresentation
+        .modifier(WorkspaceProductSheetsModifier(host: self))
+        return workspaceEventHandlers(base: base)
+    }
+
+    private func workspaceEventHandlers<Base: View>(base: Base) -> some View {
+        let notifications = base
+        .onReceive(NotificationCenter.default.publisher(for: .researchOSShowRoadmap)) { _ in
+            showingRoadmap = true
+        }
         .onReceive(NotificationCenter.default.publisher(for: .researchOSShowModelSettings)) { _ in
             settingsSection = .models
             showingSettings = true
@@ -220,18 +277,7 @@ struct CodexWorkspaceView: View {
             missionPanelExpanded = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .researchOSPreviewMissionArtifact)) { notification in
-            guard let artifact = notification.userInfo?["artifact"] as? MissionArtifact,
-                  let root = notification.userInfo?["directory"] as? URL,
-                  artifact.relativePath.hasPrefix("Artifacts/") else { return }
-            guard let url = MissionArtifactLibrary.workspaceArtifactURL(
-                relativePath: artifact.relativePath,
-                workspaceRoot: root
-            ), FileManager.default.fileExists(atPath: url.path) else { return }
-            // Ordinary agent artifacts live under Artifacts/. Limit HTML
-            // subresources and file access to that directory, not the whole
-            // workspace containing internal stores and credentials metadata.
-            let artifactsRoot = root.appendingPathComponent("Artifacts", isDirectory: true)
-            artifactPreview = MissionArtifactPreviewRequest(url: url, root: artifactsRoot, title: artifact.name)
+            previewWorkspaceArtifact(from: notification)
         }
         .onReceive(NotificationCenter.default.publisher(for: .aetherisAskSelection)) { notification in
             let text = (notification.userInfo?["text"] as? String) ?? ""
@@ -256,6 +302,7 @@ struct CodexWorkspaceView: View {
             selectConversation(id: conversation.id)
             prompt = "针对这段内容追问：\n\n> \(text.prefix(2_000))\n\n我的问题："
         }
+        let commandNotifications = notifications
         .onReceive(NotificationCenter.default.publisher(for: .labCrewNewTask)) { _ in
             beginNewTask()
         }
@@ -271,6 +318,18 @@ struct CodexWorkspaceView: View {
         .onReceive(NotificationCenter.default.publisher(for: .researchOSQuickOpen)) { _ in
             showingResources = true
         }
+        .onReceive(NotificationCenter.default.publisher(for: .researchOSRunAppCommand)) { notification in
+            guard let command = notification.object as? AppCommand else { return }
+            performAppCommand(command)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .researchOSToggleSidebar)) { _ in
+            toggleWorkspaceSidebar()
+        }
+        return workspaceStateHandlers(base: commandNotifications)
+    }
+
+    private func workspaceStateHandlers<Base: View>(base: Base) -> some View {
+        base
         .onAppear(perform: initialize)
         .onChange(of: approvalMode) { _, newValue in
             runtime?.approvalMode = newValue
@@ -338,23 +397,24 @@ struct CodexWorkspaceView: View {
         HStack(spacing: 0) {
             sidebarColumn
             centerColumn
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .layoutPriority(1)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var centerColumn: some View {
-        ZStack(alignment: .trailing) {
-            VStack(spacing: 0) {
-                CodexTopBar(
+        VStack(spacing: 0) {
+            CodexTopBar(
                 projects: store.projects,
+                selectedProject: selectedProject,
+                onRenameProject: beginRenameProject,
                 selectedProjectID: $selectedProjectID,
                 isSidebarVisible: $isSidebarVisible,
                 reducedMotion: store.settings.reducedMotion,
                 projectName: selectedProject?.name ?? "选择项目",
                 conversationTitle: conversation?.title ?? "新对话",
                 mainMode: $mainMode,
-                isMissionWorkspaceVisible: missionPanelExpanded,
-                hasMissionWorkspace: currentMission != nil,
-                onToggleMissionWorkspace: toggleMissionWorkspace,
                 showingResources: $showingResources,
                 showingModelSettings: $showingSettings,
                 conversationID: conversation?.id,
@@ -395,14 +455,21 @@ struct CodexWorkspaceView: View {
                     }
                 }
             }
-            centerContent
-            }
-            .background(CodexTheme.background)
-            .padding(.trailing, currentMission == nil ? 0 : (missionPanelExpanded ? 414 : 58))
 
-            HStack(alignment: .top, spacing: 0) {
-                if missionPanelExpanded, let mission = currentMission {
-                    MissionWorkspacePanel(
+            // The Mission workspace belongs below the top bar, not over it.
+            // Content, panel and rail are real columns so opening the panel
+            // reflows the conversation instead of covering the toolbar.
+            GeometryReader { geometry in
+                let panelMax = min(640, max(300, geometry.size.width - 474))
+                HStack(alignment: .top, spacing: 0) {
+                    centerContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(CodexTheme.background)
+
+                    if missionPanelExpanded, let mission = currentMission, missionWindowController == nil {
+                        MissionPanelResizeHandle(width: $missionPanelWidth, maxWidth: panelMax)
+
+                        MissionWorkspacePanel(
                         mission: mission,
                         directory: currentMissionDirectory,
                         runtime: runtime,
@@ -415,19 +482,34 @@ struct CodexWorkspaceView: View {
                         onOpenTerminal: openMissionTerminal,
                         contextPacket: missionRunner?.latestNodeContextPacket ?? latestMissionContextPacket,
                         onOpenGraph: { openMissionGraph(mission) },
-                        onStop: { missionRunner?.stop() },
+                        onDetach: { detachMission(mission) },
+                        onStop: {
+                            if let mission = currentMission {
+                                missionInterrupt = InterruptImpact.from(
+                                    mission: mission,
+                                    canResume: false,
+                                    resumeDetail: "当前 Mission 以节点执行为主；停止后保留产物，可从画布重试失败节点。"
+                                )
+                            }
+                        },
                         onRetry: { missionRunner?.retryFailed(missionID: mission.id) }
-                    )
-                    .frame(width: 360)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                        )
+                        .frame(width: min(missionPanelWidth, panelMax))
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
+                    if currentMission != nil {
+                        MissionWorkspaceRail(selection: $missionPanelTab, isExpanded: $missionPanelExpanded)
+                            .opacity(missionWindowController == nil ? 1 : 0.45)
+                            .allowsHitTesting(missionWindowController == nil)
+                    }
                 }
-                if currentMission != nil {
-                    MissionWorkspaceRail(selection: $missionPanelTab, isExpanded: $missionPanelExpanded)
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            .padding(.top, 4)
         }
         .background(CodexTheme.background)
+        // Programmatic panel toggles skip withAnimation; animate the reflow and
+        // the panel transition together so the panel never covers un-shrunk content.
+        .animation(.easeOut(duration: 0.16), value: missionPanelExpanded)
     }
 
     @ViewBuilder
@@ -486,7 +568,11 @@ struct CodexWorkspaceView: View {
                 onRenameProject: beginRenameProject,
                 onDeleteProject: { id in
                     projectPendingDeletion = store.projects.first { $0.id == id }
-                }
+                },
+                onShowFiles: showFileBrowser,
+                onShowRoadmap: { showingRoadmap = true },
+                onHideSidebar: { toggleWorkspaceSidebar() },
+                onQuit: { quitAetheris() }
             )
             .frame(width: CodexTheme.sidebarWidth)
             .transition(store.settings.reducedMotion ? .identity : .move(edge: .leading).combined(with: .opacity))
@@ -506,6 +592,7 @@ struct CodexWorkspaceView: View {
     private func beginNewTask(projectID: UUID?) {
         selectedMissionID = nil
         showingPaperWorkspace = false
+        showingFileBrowser = false
         mainMode = .chat
         // 新任务直接落在主输入框，不再经过二级配置工作台。
         if let current = conversation, current.messages.isEmpty, current.selectionAnchor == nil {
@@ -527,13 +614,34 @@ struct CodexWorkspaceView: View {
             section: settingsSection,
             selectedProjectID: selectedProjectID,
             updateManager: updateManager,
-            cloudAccount: cloudAccount
+            cloudAccount: cloudAccount,
+            runtime: runtime
         )
     }
 
     @ViewBuilder
     private var centerContent: some View {
-        if showingPaperWorkspace, let paperStore, let selectedPaperID {
+        if showingFileBrowser {
+            WorkspaceFileBrowserView(
+                papers: store.papers,
+                datasets: store.datasets,
+                artifacts: workspaceArtifactFiles,
+                projectName: { id in store.projects.first(where: { $0.id == id })?.name },
+                paperURL: { store.paperFileURL($0) },
+                datasetURL: { store.datasetFileURL($0) },
+                onImport: {
+                    showingFileBrowser = false
+                    showingResources = true
+                },
+                onOpenMission: { missionID in
+                    showingFileBrowser = false
+                    selectedMissionID = missionID
+                    mainMode = .chat
+                    missionPanelTab = .files
+                    missionPanelExpanded = true
+                }
+            )
+        } else if showingPaperWorkspace, let paperStore, let selectedPaperID {
             PaperWorkspaceView(
                 store: paperStore,
                 paperID: selectedPaperID,
@@ -546,6 +654,13 @@ struct CodexWorkspaceView: View {
                         }
                     }
                 },
+                canOpenCanvas: {
+                    guard let paper = paperStore.paper(id: selectedPaperID),
+                          let missionID = paper.activeMissionID,
+                          let mission = missionStore?.mission(id: missionID) else { return false }
+                    return mission.workflowID != nil
+                }(),
+                canvasUnavailableReason: "当前论文还没有可打开的执行图；先从节点启动一次 Mission。",
                 onStartMission: { nodeID in
                     startPaperMission(nodeID: nodeID)
                 }
@@ -558,6 +673,25 @@ struct CodexWorkspaceView: View {
                 runtime: runtime,
                 mission: currentMission,
                 missionDirectory: currentMissionDirectory,
+                onMissionFeedback: { messageID, rating, reason in
+                    recordMissionFeedback(messageID: messageID, rating: rating, reason: reason)
+                },
+                onPrefillPrompt: { text in
+                    prompt = text
+                    composerFocused = true
+                },
+                onRetryMission: {
+                    if let mission = currentMission { missionRunner?.retryFailed(missionID: mission.id) }
+                },
+                onShowMissionActivity: {
+                    missionPanelTab = .summary
+                    missionPanelExpanded = true
+                },
+                onShowArtifactVersions: { artifact in
+                    if let mission = currentMission {
+                        artifactVersionRequest = MissionArtifactVersionRequest(mission: mission, artifact: artifact)
+                    }
+                },
                 onPreviewArtifact: { artifact, directory in
                     let missionURL = MissionArtifactLibrary.secureURL(
                         relativePath: artifact.relativePath,
@@ -607,7 +741,9 @@ struct CodexWorkspaceView: View {
                 onSend: send,
                 onNewConversation: requestNewConversation,
                 onSendToCanvas: sendChatTextToCanvas,
-                onForkMessage: forkAndRegenerate
+                onForkMessage: forkAndRegenerate,
+                onGeneratePlanCanvas: generatePlanCanvas,
+                onLocateCanvasNode: locatePlanCanvasNode
             )
         case .canvas:
             if let currentWorkflow = activeWorkflow {
@@ -615,16 +751,27 @@ struct CodexWorkspaceView: View {
                     workflow: currentWorkflow,
                     store: workflowStore,
                     execution: workflowExecution,
+                    initialSelectedNodeID: pendingFocusedCanvasNodeID,
                     onWorkflowChange: { updated in
                         activeWorkflow = updated
                     },
                     onRun: runActiveWorkflow,
                     onRetry: { workflowExecution?.retryFailedNodes(workflow: activeWorkflow, runtime: runtime) },
-                    onReferenceToChat: referenceCanvasToChat
+                    onReferenceToChat: referenceCanvasToChat,
+                    onResumeRun: { runID in
+                        try workflowExecution?.resume(from: runID, workflow: activeWorkflow, runtime: runtime)
+                    },
+                    onRequestStop: { impact, confirmStop in
+                        workflowStopConfirmation = WorkflowStopConfirmation(impact: impact, confirm: confirmStop)
+                    }
                 )
                 .id(currentWorkflow.id)
             } else {
-                CodexWorkflowPlaceholder(mode: mainMode) { mainMode = .chat }
+                CodexWorkflowPlaceholder(
+                    mode: mainMode,
+                    onBack: { mainMode = .chat },
+                    onNewWorkflow: requestNewWorkflow
+                )
             }
         case .split:
             CodexSplitWorkflowView(
@@ -643,6 +790,7 @@ struct CodexWorkspaceView: View {
                     mainMode = .canvas
                     if let workflow = workflowStore.snapshot.workflows.first(where: { $0.id == summary.workflowID }) {
                         activeWorkflow = workflow
+                        runtime?.activeWorkflowID = workflow.id
                     }
                 }
             })
@@ -652,14 +800,35 @@ struct CodexWorkspaceView: View {
 
     // MARK: Mission 工作区
 
-    private func toggleMissionWorkspace() {
-        guard currentMission != nil else { return }
-        withAnimation(.easeOut(duration: 0.16)) {
-            missionPanelExpanded.toggle()
-        }
+    private func detachMission(_ mission: ResearchMission) {
+        guard missionWindowController == nil,
+              let missionStore, let runtime else { return }
+        let controller = MissionWorkspaceWindowController(
+            missionID: mission.id,
+            missionStore: missionStore,
+            runtime: runtime,
+            runner: missionRunner,
+            workspaceStore: store,
+            agentStore: agentStore,
+            workflowStore: workflowStore,
+            workspaceManager: workspaceManager,
+            appearance: store.settings.appearance,
+            initialTab: missionPanelTab,
+            onClose: {
+                missionWindowController = nil
+                missionPanelExpanded = true
+            },
+            onOpenGraph: { openMissionGraph(mission) },
+            onRetry: { missionRunner?.retryFailed(missionID: mission.id) }
+        )
+        missionWindowController = controller
+        missionPanelExpanded = false
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
     }
 
-    private var currentMission: ResearchMission? {
+    var currentMission: ResearchMission? {
         missionStore?.mission(id: selectedMissionID)
     }
 
@@ -726,23 +895,172 @@ struct CodexWorkspaceView: View {
         return try? missionStore?.directory(for: mission)
     }
 
+    func globalSearchDidChange(_ query: String) {
+        scheduleSearch(query: query)
+    }
+
+    func globalSearchVisibilityDidChange(_ visible: Bool) {
+        if visible { scheduleSearch(query: globalSearchQuery, immediate: true) }
+    }
+
+    private func scheduleSearch(query: String, immediate: Bool = false) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            searchResults = []
+            return
+        }
+        // Results from the previous query must not masquerade as hits for the
+        // current one while the debounce and background scan are in flight.
+        if trimmed != lastSearchedQuery {
+            searchResults = []
+            searchInFlight = true
+        }
+        let token = UUID()
+        searchDebounceToken = token
+        let delay: UInt64 = immediate ? 0 : 220_000_000
+        Task { @MainActor in
+            if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+            guard searchDebounceToken == token else { return }
+            lastSearchedQuery = trimmed
+            updateSearchResults(query: trimmed)
+        }
+    }
+
+    private func updateSearchResults(query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            searchResults = []
+            searchInFlight = false
+            return
+        }
+        let conversations = agentStore.snapshot.conversations
+        let missions = missionStore?.missions ?? []
+        let papers = paperStore?.papers ?? []
+        let workflows = workflowStore.snapshot.workflows
+        let root = workspaceManager.rootURL ?? store.supportDirectory
+        Task.detached(priority: .userInitiated) {
+            let results = GlobalSearchModel.search(
+                query: trimmed,
+                conversations: conversations,
+                missions: missions,
+                papers: papers,
+                workflows: workflows,
+                workspaceRoot: root
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                // Ignore stale disk scans when the user has typed another query.
+                guard globalSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
+                searchResults = results
+                searchInFlight = false
+            }
+        }
+    }
+
+    private var workspaceArtifactFiles: [WorkspaceFileItem] {
+        let root = workspaceManager.rootURL ?? store.supportDirectory
+        return (missionStore?.missions ?? []).flatMap { mission in
+            mission.artifacts.compactMap { artifact -> WorkspaceFileItem? in
+                guard artifact.relativePath.hasPrefix("Artifacts/") else { return nil }
+                guard let url = MissionArtifactLibrary.workspaceArtifactURL(
+                    relativePath: artifact.relativePath,
+                    workspaceRoot: root
+                ) else { return nil }
+                let exists = FileManager.default.fileExists(atPath: url.path)
+                return WorkspaceFileItem(
+                    id: "artifact:\(artifact.id.uuidString)",
+                    title: artifact.name,
+                    subtitle: artifact.relativePath,
+                    detail: artifact.size.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) },
+                    url: url,
+                    allowedRoot: root.appendingPathComponent("Artifacts", isDirectory: true),
+                    exists: exists,
+                    badge: "任务产物",
+                    missionID: mission.id
+                )
+            }
+        }
+    }
+
+    private func showFileBrowser() {
+        showingPaperWorkspace = false
+        selectedMissionID = nil
+        missionPanelExpanded = false
+        mainMode = .chat
+        showingFileBrowser = true
+    }
+
+    func openGlobalSearchResult(_ result: GlobalSearchResult) {
+        switch result.kind {
+        case .conversation:
+            if let id = result.objectID {
+                showingFileBrowser = false
+                showingPaperWorkspace = false
+                selectConversation(id: id)
+            }
+        case .mission, .artifact:
+            if let id = result.objectID {
+                showingFileBrowser = false
+                showingPaperWorkspace = false
+                selectedMissionID = id
+                mainMode = .chat
+                missionPanelExpanded = true
+                missionPanelTab = result.kind == .artifact ? .files : .summary
+            }
+        case .paper:
+            if let id = result.objectID { openPaper(id) }
+        case .workflow:
+            if let id = result.objectID {
+                showingFileBrowser = false
+                showingPaperWorkspace = false
+                selectWorkflow(id: id)
+            }
+        case .file:
+            showingSearch = false
+            guard let url = result.fileURL,
+                  FileManager.default.fileExists(atPath: url.path) else { return }
+            let root = workspaceManager.rootURL ?? store.supportDirectory
+            artifactPreview = MissionArtifactPreviewRequest(
+                url: url,
+                root: GlobalSearchModel.previewRoot(for: url, workspaceRoot: root),
+                title: result.title
+            )
+        }
+        showingSearch = false
+    }
+
     private func startResearchMission(question: String, profileID: UUID, conversationID: UUID?) {
-        var authorization = MissionAuthorization()
-        authorization.literatureSearch = true
-        authorization.writeNotes = approvalMode != "manual"
-        authorization.existingDataAnalysis = approvalMode != "manual"
-        authorization.executeCode = true
-        authorization.networkForCode = false
-        var budget = MissionBudget()
-        budget.maxModelCalls = 1_000
-        createMission(
+        // 输入栏不再让用户勾选交付格式；默认保留报告，具体格式由提示词与规划器决定。
+        var deliverables = researchDeliverables
+        if deliverables.items.isEmpty {
+            deliverables.items = [.report]
+        }
+        missionStartRequest = MissionStartConfirmation.make(
             question: question,
+            profileID: profileID,
+            conversationID: conversationID,
+            approvalMode: approvalMode,
+            deliverables: deliverables
+        )
+    }
+
+    func confirmMissionStart(_ request: MissionStartRequest, executeCode: Bool) {
+        var authorization = request.authorization
+        authorization.executeCode = executeCode
+        authorization.networkForCode = false
+        missionStartRequest = nil
+        if let nodeID = request.paperNodeID {
+            startPaperMissionAfterConfirmation(request, nodeID: nodeID, authorization: authorization)
+            return
+        }
+        createMission(
+            question: request.question,
             authorization: authorization,
-            budget: budget,
-            template: nil,
-            deliverables: researchDeliverables,
-            preferredProfileID: profileID,
-            reuseConversationID: conversationID
+            budget: request.budget,
+            template: request.template,
+            deliverables: request.deliverables,
+            preferredProfileID: request.profileID,
+            reuseConversationID: request.conversationID
         )
     }
 
@@ -753,9 +1071,12 @@ struct CodexWorkspaceView: View {
         template: MissionTemplate?,
         deliverables: MissionDeliverableSelection = .init(),
         preferredProfileID: UUID? = nil,
-        reuseConversationID: UUID? = nil
+        reuseConversationID: UUID? = nil,
+        clearPrompt: Bool = true
     ) {
         guard let missionStore else { return }
+        // 云端内置试用允许匿名调用；只有服务端明确返回需要登录时才在错误
+        // 信息中引导账户设置，不能在启动前凭本地无会话拦截任务。
         var mission = ResearchMission(question: question, projectID: selectedProjectID)
         mission.authorization = authorization
         mission.deliverables = deliverables
@@ -794,7 +1115,7 @@ struct CodexWorkspaceView: View {
         }
         starter.messages.append(AgentMessage(
             role: .assistant,
-            content: "已创建研究任务。我会先规划检索与证据综合，再按你选择的格式生成交付物。你可以继续在这里追问；阶段、执行动态和产物在右侧任务面板，完整依赖图可在画布查看。"
+            content: "已创建研究任务。我会先规划检索与证据综合，再按你问题中要求的产物形式生成文件。你可以继续在这里追问；阶段、执行动态和产物在右侧任务面板，完整依赖图会在规划完成后自动打开。"
         ))
         agentStore.update(starter)
         agentStore.snapshot.selectedConversationID = missionConversation.id
@@ -804,12 +1125,82 @@ struct CodexWorkspaceView: View {
         _ = try? missionStore.directory(for: mission)
         if let preferredProfileID { agentStore.selectProfile(preferredProfileID) }
         selectedMissionID = mission.id
-        prompt = ""
+        if clearPrompt { prompt = "" }
+        // 创建后直接展示任务摘要；规划完成并生成 workflowID 时由
+        // missionWorkflowAutoSwitch 自动切到画布，让"任务拆分→流程图"可见。
         mainMode = .chat
         missionPanelExpanded = true
         missionPanelTab = .summary
+        pendingAutoOpenCanvasMissionID = mission.id
         // “开始自动研究”是一次完整目标流程：规划成功后立即执行，不能停在待运行。
         missionRunner?.run(missionID: mission.id)
+    }
+
+    func artifactVersionsSheet(for request: MissionArtifactVersionRequest) -> some View {
+        MissionArtifactVersionsSheet(
+            mission: request.mission,
+            artifact: request.artifact,
+            directory: try? missionStore?.directory(for: request.mission),
+            onRestore: { source, reason in
+                restoreMissionArtifact(source, reason: reason, missionID: request.mission.id)
+            },
+            onPreview: { version in
+                guard let directory = try? missionStore?.directory(for: request.mission),
+                      let url = MissionArtifactLibrary.secureURL(relativePath: version.relativePath, directory: directory) else { return }
+                artifactPreview = MissionArtifactPreviewRequest(url: url, root: directory, title: version.name)
+            },
+            onDismiss: { artifactVersionRequest = nil }
+        )
+    }
+
+    private func restoreMissionArtifact(_ source: MissionArtifact, reason: String, missionID: UUID) -> Error? {
+        guard var mission = missionStore?.mission(id: missionID),
+              let directory = try? missionStore?.directory(for: mission) else {
+            return MissionArtifactVersionError.sourceMissing
+        }
+        let sanitized = AgentEventSanitizer.sanitize(reason, limit: 500).text
+        do {
+            let result = try MissionArtifactVersioning.restore(
+                source,
+                in: &mission,
+                directory: directory,
+                reason: sanitized
+            )
+            missionStore?.upsert(mission)
+            missionStore?.saveTimeline(for: mission)
+            artifactVersionRequest = MissionArtifactVersionRequest(mission: mission, artifact: result.artifact)
+            return nil
+        } catch {
+            mission.events.append(MissionEvent(
+                kind: "artifact_restore_failed",
+                title: "恢复版本失败",
+                detail: error.localizedDescription,
+                taskID: source.taskID
+            ))
+            missionStore?.upsert(mission)
+            return error
+        }
+    }
+
+    private func recordMissionFeedback(messageID: UUID, rating: String, reason: String) {
+        guard let missionID = selectedMissionID ?? currentMission?.id,
+              var mission = missionStore?.mission(id: missionID) else { return }
+        let runID = mission.artifacts.first { $0.sourceMessageID == messageID }?.missionRunID
+            ?? (mission.lastResultMessageID == messageID ? mission.lastRunID : nil)
+        let sanitized = AgentEventSanitizer.sanitize(reason, limit: 1_000).text
+        MissionFeedbackLibrary.upsert(
+            rating: rating,
+            reason: sanitized,
+            runID: runID,
+            into: &mission
+        )
+        mission.events.append(MissionEvent(
+            kind: "feedback_recorded",
+            title: rating == "up" ? "用户反馈：满意" : "用户反馈：需要改进",
+            detail: sanitized,
+            taskID: nil
+        ))
+        missionStore?.upsert(mission)
     }
 
     private func sendMissionSideChat() {
@@ -867,18 +1258,9 @@ struct CodexWorkspaceView: View {
     }
 
     private func startPaperMission(nodeID: String) {
-        guard let paperID = selectedPaperID,
-              var paper = paperStore?.paper(id: paperID),
+        guard let paper = paperStore?.paper(id: selectedPaperID),
               let definition = PaperNodeCatalog.definition(nodeID),
               let profile = resolveRunProfile(promptOnMissing: true) else { return }
-        var authorization = MissionAuthorization()
-        authorization.literatureSearch = true
-        authorization.writeNotes = approvalMode != "manual"
-        authorization.existingDataAnalysis = approvalMode != "manual"
-        authorization.executeCode = true
-        authorization.networkForCode = false
-        var budget = MissionBudget()
-        budget.maxModelCalls = 1_000
         let question = """
         论文项目：\(paper.title)
         当前阶段：\(definition.stage.title)
@@ -890,13 +1272,31 @@ struct CodexWorkspaceView: View {
         已有缺口：\(paper.gaps.map(\.statement).joined(separator: "；"))
         请生成该节点的候选产物并保留来源；不得替作者做最终科学判断、作者确认或外部投稿。
         """
-        createMission(
+        missionStartRequest = MissionStartConfirmation.make(
             question: question,
+            profileID: profile.id,
+            conversationID: nil,
+            paperNodeID: nodeID,
+            approvalMode: approvalMode,
+            deliverables: MissionDeliverableSelection(items: [.report])
+        )
+    }
+
+    private func startPaperMissionAfterConfirmation(
+        _ request: MissionStartRequest,
+        nodeID: String,
+        authorization: MissionAuthorization
+    ) {
+        guard let paperID = selectedPaperID,
+              var paper = paperStore?.paper(id: paperID),
+              let definition = PaperNodeCatalog.definition(nodeID) else { return }
+        createMission(
+            question: request.question,
             authorization: authorization,
-            budget: budget,
+            budget: request.budget,
             template: nil,
-            deliverables: MissionDeliverableSelection(items: [.report]),
-            preferredProfileID: profile.id
+            deliverables: request.deliverables,
+            preferredProfileID: request.profileID
         )
         guard let missionID = selectedMissionID else { return }
         paper.missionIDs.append(missionID)
@@ -932,6 +1332,7 @@ struct CodexWorkspaceView: View {
     private func openPaper(_ id: UUID) {
         selectedPaperID = id
         paperStore?.select(id: id)
+        showingFileBrowser = false
         showingPaperWorkspace = true
         mainMode = .chat
         selectedMissionID = nil
@@ -963,6 +1364,7 @@ struct CodexWorkspaceView: View {
         } else {
             activeWorkflow = workflow
         }
+        runtime?.activeWorkflowID = activeWorkflow?.id
         mainMode = .canvas
     }
 
@@ -1012,11 +1414,12 @@ struct CodexWorkspaceView: View {
             #endif
         }
         if runtime == nil {
-            runtime = AgentRuntime(store: store, agentStore: agentStore, runHistory: runHistory)
+            runtime = AgentRuntime(store: store, agentStore: agentStore, runHistory: runHistory, workflowStore: workflowStore)
             runHistory.markInterruptedRuns()
             Task { await updateManager.checkAutomaticallyIfNeeded() }
         }
         runtime?.approvalMode = approvalMode
+        runtime?.activeWorkflowID = activeWorkflow?.id
         if workflowExecution == nil {
             workflowStore.markInterruptedRuns()
             workflowExecution = WorkflowExecutionViewModel(workflowStore: workflowStore, workspaceStore: store, agentStore: agentStore)
@@ -1101,6 +1504,7 @@ struct CodexWorkspaceView: View {
         workflow.nodes.append(node)
         activeWorkflow = workflow
         workflowStore.upsert(workflow)
+        runtime?.activeWorkflowID = workflow.id
         mainMode = .canvas
     }
 
@@ -1177,7 +1581,104 @@ struct CodexWorkspaceView: View {
                 selectedProjectID = projectID
             }
             activeWorkflow = workflow
+            runtime?.activeWorkflowID = workflow.id
             mainMode = .canvas
+        }
+    }
+
+    /// 语音/文本命令需要画布时，若当前没有打开的工作流就先建一个，
+    /// 否则通知没有接收者，用户会看到“切到了画布但什么都没有”。
+    @discardableResult
+    private func ensureActiveWorkflowForCommand() -> ResearchWorkflow? {
+        if let activeWorkflow { return activeWorkflow }
+        guard let created = workflowStore.createWorkflow(
+            name: "对话生成的研究流程",
+            projectID: selectedProjectID
+        ) else { return nil }
+        activeWorkflow = created
+        runtime?.activeWorkflowID = created.id
+        return created
+    }
+
+    /// 执行本地自然语言/语音命令。返回提示文案用于对话反馈。
+    @discardableResult
+    private func performAppCommand(_ command: AppCommand) -> String? {
+        switch command {
+        case .showCanvas:
+            mainMode = .canvas
+            return "已打开画布"
+        case .showChat:
+            mainMode = .chat
+            return "已回到对话"
+        case .showFiles:
+            showingPaperWorkspace = false
+            showingFileBrowser = true
+            mainMode = .chat
+            return "已打开资料与文件"
+        case .showPapers:
+            showingFileBrowser = false
+            showingResources = true
+            return "已打开论文与资料"
+        case .showBrowser:
+            NotificationCenter.default.post(name: .researchOSShowAgentBrowser, object: nil)
+            return "已打开任务浏览器"
+        case .showGlobalSearch:
+            showingSearch = true
+            return "已打开全局搜索"
+        case .showSettings:
+            showingSettings = true
+            return "已打开设置"
+        case .toggleSidebar:
+            if store.settings.reducedMotion {
+                isSidebarVisible.toggle()
+            } else {
+                withAnimation(.easeOut(duration: 0.16)) { isSidebarVisible.toggle() }
+            }
+            return "已切换侧栏"
+        case .setAppearance(let mode):
+            let appearance: AppearanceMode = mode == "dark" ? .dark : mode == "light" ? .light : .system
+            store.settings.appearance = appearance
+            store.save()
+            CodexTheme.update(settings: store.settings)
+            return "已切换外观"
+        case .selectModel(let name):
+            guard let profile = agentStore.snapshot.profiles.first(where: {
+                $0.modelID == name || $0.name.lowercased().contains(name)
+            }) else { return "没有找到模型 \(name)" }
+            agentStore.selectProfile(profile.id)
+            return "已切换到 \(profile.name)"
+        case .addWorkflowStep(let kind):
+            guard ensureActiveWorkflowForCommand() != nil else { return "无法创建画布" }
+            mainMode = .canvas
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                NotificationCenter.default.post(name: .researchOSAddWorkflowStep, object: kind)
+            }
+            return kind == nil ? "已打开步骤生成器" : "已在画布末尾添加步骤"
+        case .generateWorkflow(let prompt):
+            guard ensureActiveWorkflowForCommand() != nil else { return "无法创建画布" }
+            mainMode = .canvas
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                NotificationCenter.default.post(name: .researchOSGenerateWorkflow, object: prompt)
+            }
+            return "正在根据描述生成步骤链"
+        case .startResearch(let question):
+            mainMode = .chat
+            guard let profile = resolveRunProfile(promptOnMissing: true) else {
+                return "请先配置模型"
+            }
+            let targetConversation = conversation ?? agentStore.snapshot.conversations.first
+            // 直接走既有的启动确认/权限面板；不再回填“帮我研究…”原句，
+            // 否则再次发送会重复命中本地命令。
+            startResearchMission(
+                question: question,
+                profileID: profile.id,
+                conversationID: targetConversation?.id
+            )
+            return "已打开研究任务确认"
+        case .renameProject(let name):
+            guard let project = selectedProject else { return "请先选择项目" }
+            store.renameProject(id: project.id, name: name)
+            return "项目已重命名为 \(name)"
         }
     }
 
@@ -1227,6 +1728,25 @@ struct CodexWorkspaceView: View {
         panel.directoryURL = workspaceManager.rootURL
         guard panel.runModal() == .OK, let url = panel.url else { return }
         handleWorkspaceSwitch(to: url)
+    }
+
+    private func toggleWorkspaceSidebar() {
+        if store.settings.reducedMotion {
+            isSidebarVisible.toggle()
+        } else {
+            withAnimation(.easeOut(duration: 0.16)) { isSidebarVisible.toggle() }
+        }
+    }
+
+    /// 退出前保存并停止 Agent/Mission；正常窗口关闭仍由应用委托处理。
+    private func quitAetheris() {
+        store.save()
+        agentStore.save()
+        workflowStore.save()
+        runtime?.cancelAll()
+        missionRunner?.stop()
+        workflowExecution?.cancel()
+        NSApp.terminate(nil)
     }
 
     private func prepareForWorkspaceSwitch() {
@@ -1289,6 +1809,7 @@ struct CodexWorkspaceView: View {
         guard !isWorkflowBusy, let workflow = workflowStore.snapshot.workflows.first(where: { $0.id == id }) else { return }
         workflowStore.select(id: id)
         activeWorkflow = workflow
+        runtime?.activeWorkflowID = workflow.id
         if workflow.projectID != nil { selectedProjectID = workflow.projectID }
         if mainMode == .chat || mainMode == .runs { mainMode = .canvas }
     }
@@ -1302,6 +1823,7 @@ struct CodexWorkspaceView: View {
         guard !isWorkflowBusy, let workflow = workflowStore.snapshot.workflows.first(where: { $0.id == id }) else { return }
         let copy = workflowStore.duplicate(workflow)
         activeWorkflow = copy
+        runtime?.activeWorkflowID = copy.id
         mainMode = .canvas
     }
 
@@ -1310,12 +1832,68 @@ struct CodexWorkspaceView: View {
         workflowStore.delete(id: id)
         if activeWorkflow?.id == id {
             activeWorkflow = workflowStore.selectedWorkflow
+            runtime?.activeWorkflowID = activeWorkflow?.id
         }
         if workflowStore.snapshot.workflows.isEmpty { mainMode = .chat }
     }
 
     private var isWorkflowBusy: Bool {
         workflowExecution?.isRunning == true
+    }
+
+    private func previewWorkspaceArtifact(from notification: Notification) {
+        guard let artifact = notification.userInfo?["artifact"] as? MissionArtifact,
+              let root = notification.userInfo?["directory"] as? URL,
+              artifact.relativePath.hasPrefix("Artifacts/") else { return }
+        guard let url = MissionArtifactLibrary.workspaceArtifactURL(
+            relativePath: artifact.relativePath,
+            workspaceRoot: root
+        ), FileManager.default.fileExists(atPath: url.path) else { return }
+        // Ordinary agent artifacts live under Artifacts/. Limit HTML
+        // subresources and file access to that directory, not the whole
+        // workspace containing internal stores and credentials metadata.
+        let artifactsRoot = root.appendingPathComponent("Artifacts", isDirectory: true)
+        artifactPreview = MissionArtifactPreviewRequest(url: url, root: artifactsRoot, title: artifact.name)
+    }
+
+    private func generatePlanCanvas(for conversation: AgentConversation) async throws -> UUID? {
+        guard let runtime else { throw AgentCanvasError.noWorkflow }
+        let result = try await runtime.generatePlanOnCanvas(conversation: conversation)
+        if let workflow = workflowStore.snapshot.workflows.first(where: { $0.id == result.workflowID }) {
+            activeWorkflow = workflow
+            runtime.activeWorkflowID = workflow.id
+        }
+        mainMode = .canvas
+        if let nodeID = result.nodeIDs.first {
+            pendingFocusedCanvasNodeID = nodeID
+            focusCanvasNode(workflowID: result.workflowID, nodeID: nodeID)
+        }
+        return result.nodeIDs.first
+    }
+
+    private func locatePlanCanvasNode(_ nodeID: UUID) {
+        guard let workflow = activeWorkflow,
+              workflow.nodes.contains(where: { $0.id == nodeID }) else {
+            runtime?.state(for: conversation?.id)?.errorMessage = "该节点属于另一张画布或已被复制/删除；请在当前画布重新生成计划映射。"
+            return
+        }
+        runtime?.activeWorkflowID = workflow.id
+        mainMode = .canvas
+        pendingFocusedCanvasNodeID = nodeID
+        focusCanvasNode(workflowID: workflow.id, nodeID: nodeID)
+    }
+
+    private func focusCanvasNode(workflowID: UUID?, nodeID: UUID) {
+        // WorkflowCanvasView also consumes initialSelectedNodeID when it is
+        // first inserted; the notification covers an already-visible canvas.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            guard let workflowID else { return }
+            NotificationCenter.default.post(
+                name: .labCrewFocusWorkflowNode,
+                object: nil,
+                userInfo: ["workflowID": workflowID, "nodeID": nodeID]
+            )
+        }
     }
 
     private func runActiveWorkflow() {
@@ -1328,6 +1906,21 @@ struct CodexWorkspaceView: View {
     private func send() {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        // 本地应用命令优先：主题/模型/页面/画布操作不消耗模型额度，
+        // 也不要求登录；无法识别时才进入正常对话或研究任务流程。
+        if let command = AppCommand.parse(text) {
+            prompt = ""
+            let feedback = performAppCommand(command)
+            if let feedback, let conversation {
+                var updated = conversation
+                updated.messages.append(AgentMessage(role: .user, content: text))
+                updated.messages.append(AgentMessage(role: .assistant, content: "已执行：\(feedback)"))
+                updated.updatedAt = Date()
+                agentStore.update(updated)
+                agentStore.save()
+            }
+            return
+        }
         guard let profile = resolveRunProfile(promptOnMissing: true) else { return }
         guard let runtime else { return }
 
@@ -1349,18 +1942,40 @@ struct CodexWorkspaceView: View {
             targetConversation = created
         }
 
+        // 运行中发送 = steer（追加到当前轮的下一次请求，不重启轮）。
+        // 必须先于 Mission 自动触发，否则追加指令会误启新 Mission；steer 失败
+        // （旧循环/runner 尚未注册）时保留草稿，绝不能清空后调用会被 guard 拒绝的 send。
+        let isRunning = targetConversation.id == conversation?.id
+            && runtime.state(for: targetConversation.id)?.isRunning == true
         let hasMission = selectedMissionID != nil || currentMission != nil
-        if ResearchMissionTrigger.shouldStart(
+        let startsMission = ResearchMissionTrigger.shouldStart(
             mode: composerMode,
             text: text,
             messageCount: targetConversation.messages.count,
             hasMission: hasMission,
             hasResources: !selectedPaperIDs.isEmpty || !selectedDatasetIDs.isEmpty || !pendingCanvasReferences.isEmpty
+        )
+        switch CodexComposerSendRoute.resolve(
+            isRunning: isRunning,
+            canSteer: runtime.canSteer(conversationID: targetConversation.id),
+            startsMission: startsMission
         ) {
-            prompt = ""
+        case .steer:
+            if runtime.steer(conversationID: targetConversation.id, text: text) {
+                prompt = ""
+            } else {
+                runtime.state(for: targetConversation.id)?.errorMessage = "本轮刚刚结束，暂时无法追加；输入已保留，请直接再次发送。"
+            }
+            return
+        case .steerUnavailable:
+            runtime.state(for: targetConversation.id)?.errorMessage = "当前任务暂不支持追加指令；请先停止本轮，再发送新消息。输入已保留。"
+            return
+        case .mission:
             latestMissionContextPacket = nil
             startResearchMission(question: text, profileID: profile.id, conversationID: targetConversation.id)
             return
+        case .regular:
+            break
         }
 
         let context = makeAgentContext()
@@ -1483,6 +2098,7 @@ private struct WorkspaceCoreSheetsModifier: ViewModifier {
     @Environment(WorkspaceManager.self) private var workspaceManager
 
     let cloudAccount: CloudSessionCoordinator
+    let runtime: AgentRuntime?
     @Binding var showingSettings: Bool
     @Binding var nameRequest: ResourceNameRequest?
     @Binding var canvasReferenceTarget: CanvasReferenceTargetRequest?
@@ -1509,7 +2125,8 @@ private struct WorkspaceCoreSheetsModifier: ViewModifier {
                 AetherisSettingsView(
                     section: settingsSection,
                     selectedProjectID: selectedProjectID,
-                    cloudAccount: cloudAccount
+                    cloudAccount: cloudAccount,
+                    runtime: runtime
                 )
                 .environment(agentStore)
                 .environment(store)
@@ -1655,36 +2272,21 @@ private struct WorkspaceResourceSheetsModifier: ViewModifier {
             } message: {
                 Text("工作流定义将被移除；已保存的运行产物文件保留在本机。此操作不可撤销。")
             }
-            .sheet(isPresented: $showingSearch) {
-                CodexConversationSearch { id in
-                    selectConversation(id)
-                    showingSearch = false
-                }
-                .environment(agentStore)
-            }
             .sheet(item: $artifactPreview) { request in
-                VStack(spacing: 0) {
-                    HStack(spacing: 10) {
-                        Text(request.title).font(.system(size: 12, weight: .semibold))
-                        Spacer()
-                        Button("完成") { artifactPreview = nil }
-                            .keyboardShortcut(.escape, modifiers: [])
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(height: 44)
-                    Divider()
-                    DocumentPreviewView(url: request.url, allowedRoot: request.root)
-                }
-                .frame(minWidth: 820, minHeight: 600)
+                ArtifactPreviewSheet(request: $artifactPreview)
             }
             .sheet(item: $citationTarget) { target in
                 CitationReaderView(target: target)
                     .environment(store)
             }
-            .alert("插件与自动化尚未开放", isPresented: $showingWorkflowUnavailable) {
+            .alert("该能力当前不可用", isPresented: $showingWorkflowUnavailable) {
+                Button("查看能力路线图") {
+                    showingWorkflowUnavailable = false
+                    NotificationCenter.default.post(name: .researchOSShowRoadmap, object: nil)
+                }
                 Button("知道了", role: .cancel) {}
             } message: {
-                Text("节点画布与工作流已可使用；MCP/第三方插件、自动规划和定时自动化将在后续阶段开放。")
+                Text("节点画布与工作流可正常使用；插件、自动规划和定时任务的当前支持范围见能力路线图。")
             }
             .environment(\.openURL, OpenURLAction { url in
                 guard let target = CitationRenderer.parse(url) else { return .systemAction }
@@ -1788,15 +2390,14 @@ struct MoveTarget: Identifiable {
 
 private struct CodexTopBar: View {
     let projects: [ResearchProject]
+    var selectedProject: ResearchProject?
+    var onRenameProject: ((UUID) -> Void)?
     @Binding var selectedProjectID: UUID?
     @Binding var isSidebarVisible: Bool
     var reducedMotion: Bool = false
     let projectName: String
     let conversationTitle: String
     @Binding var mainMode: CodexMainMode
-    let isMissionWorkspaceVisible: Bool
-    let hasMissionWorkspace: Bool
-    let onToggleMissionWorkspace: () -> Void
     @Binding var showingResources: Bool
     @Binding var showingModelSettings: Bool
     var conversationID: UUID?
@@ -1831,6 +2432,12 @@ private struct CodexTopBar: View {
             Menu {
                 ForEach(projects) { project in
                     Button(project.name) { selectedProjectID = project.id }
+                }
+                Divider()
+                if let selectedProject, let onRenameProject {
+                    Button("重命名「\(selectedProject.name)」…") {
+                        onRenameProject(selectedProject.id)
+                    }
                 }
             } label: {
                 HStack(spacing: 7) {
@@ -1870,6 +2477,8 @@ private struct CodexTopBar: View {
                 } label: {
                     Text(mainMode.rawValue)
                         .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 10)
                         .frame(minHeight: 28)
                         .background(CodexTheme.input, in: RoundedRectangle(cornerRadius: 5))
@@ -1887,6 +2496,8 @@ private struct CodexTopBar: View {
                         } label: {
                             Text(mode.rawValue)
                                 .font(.system(size: 10.5))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(mainMode == mode ? CodexTheme.selectedText : CodexTheme.secondary)
                                 .padding(.horizontal, 10)
                                 .frame(minHeight: 28)
@@ -1925,14 +2536,6 @@ private struct CodexTopBar: View {
                 .accessibilityLabel("当前对话更多操作")
             }
             CodexIconButton(systemImage: "slider.horizontal.3", help: "模型设置") { showingModelSettings = true }
-            if hasMissionWorkspace {
-                CodexIconButton(
-                    systemImage: "sidebar.trailing",
-                    help: isMissionWorkspaceVisible ? "收起任务工作区" : "展开任务工作区"
-                ) {
-                    onToggleMissionWorkspace()
-                }
-            }
         }
     }
 }
@@ -1940,21 +2543,25 @@ private struct CodexTopBar: View {
 private struct CodexWorkflowPlaceholder: View {
     let mode: CodexMainMode
     let onBack: () -> Void
+    var onNewWorkflow: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 16) {
             Image(systemName: "point.3.connected.trianglepath.dotted")
                 .font(.system(size: 34, weight: .ultraLight))
                 .foregroundStyle(CodexTheme.tertiary)
-            Text("\(mode.rawValue)工作流正在接入")
+            Text("还没有打开的工作流")
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(CodexTheme.text)
-            Text("节点画布、类型连线、真实 DAG 执行和多分支并排将按实施任务依次出现。\n当前版本不会用静态演示节点替代可运行工作流。")
+            Text("从侧栏选择已有工作流，或新建空白工作流和研究模板。\n节点、连线与运行结果会保存在当前工作区。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(CodexTheme.secondary)
                 .multilineTextAlignment(.center)
                 .lineSpacing(4)
-            CodexButton(title: "返回对话", systemImage: "chevron.left", action: onBack)
+            HStack(spacing: 10) {
+                CodexButton(title: "返回对话", systemImage: "chevron.left", action: onBack)
+                CodexButton(title: "新建工作流", systemImage: "plus", action: onNewWorkflow)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(40)
@@ -2047,5 +2654,12 @@ private struct CodexConversationSearch: View {
 
 extension Notification.Name {
     static let researchOSQuickOpen = Notification.Name("ResearchOSQuickOpen")
+    static let researchOSShowGlobalSearch = Notification.Name("ResearchOSShowGlobalSearch")
+    static let researchOSShowAccount = Notification.Name("ResearchOSShowAccount")
+    static let researchOSShowAgentBrowser = Notification.Name("ResearchOSShowAgentBrowser")
+    static let researchOSBrowserDidRequestApproval = Notification.Name("ResearchOSBrowserDidRequestApproval")
+    static let researchOSRunAppCommand = Notification.Name("ResearchOSRunAppCommand")
+    static let researchOSGenerateWorkflow = Notification.Name("ResearchOSGenerateWorkflow")
+    static let researchOSAddWorkflowStep = Notification.Name("ResearchOSAddWorkflowStep")
     static let labCrewFocusWorkflowNode = Notification.Name("LabCrewFocusWorkflowNode")
 }

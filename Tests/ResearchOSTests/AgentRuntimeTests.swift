@@ -911,6 +911,62 @@ final class AgentRuntimeTests: XCTestCase {
         )
     }
 
+    func testCanvasProposalRejectionAndCancellationNeverWrite() async throws {
+        for cancel in [false, true] {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("aetheris-canvas-runtime-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let store = WorkspaceStore(storageDirectory: directory)
+            let agentStore = AgentStore(storageDirectory: directory)
+            let workflowStore = WorkflowStore(storageDirectory: directory)
+            workflowStore.writeGate = WorkspaceWriteGate()
+            let projectID = try XCTUnwrap(store.projects.first?.id)
+            var graph = try XCTUnwrap(workflowStore.createWorkflow(name: "拒绝测试", projectID: projectID))
+            graph.nodes = []
+            workflowStore.upsert(graph)
+            let beforeData = try Data(contentsOf: directory.appendingPathComponent("workflows.json"))
+            let beforeVersion = workflowStore.selectedWorkflow?.version
+
+            let runtime = AgentRuntime(store: store, agentStore: agentStore, workflowStore: workflowStore)
+            runtime.activeWorkflowID = graph.id
+            let conversation = try XCTUnwrap(agentStore.createConversation(projectID: projectID))
+            let callID = cancel ? "canvas-cancel" : "canvas-reject"
+            let client = ScriptedModelClient(turns: [
+                ModelTurn(text: "提案", toolCalls: [
+                    ModelWireToolCall(
+                        id: callID, name: "canvas_propose",
+                        argumentsJSON: #"{"nodes":[{"kind":"text_input","title":"不应写入"}]}"#
+                    )
+                ]),
+                ModelTurn(text: "已处理", toolCalls: [])
+            ])
+            runtime.send(
+                prompt: "修改画布", conversation: conversation,
+                context: AgentContext(projectID: projectID),
+                profile: ModelProfile(name: "Test", provider: .openAICompatible), client: client
+            )
+            try await waitUntil { runtime.pendingApproval?.toolCallID == callID }
+            if cancel {
+                runtime.cancel(conversationID: conversation.id)
+            } else {
+                let approval = try XCTUnwrap(runtime.pendingApproval)
+                XCTAssertTrue(runtime.resolveApproval(
+                    conversationID: conversation.id, toolCallID: callID,
+                    approvalID: approval.id, approved: false
+                ))
+            }
+            try await waitUntil { !runtime.isRunning }
+
+            XCTAssertEqual(workflowStore.selectedWorkflow?.version, beforeVersion)
+            XCTAssertTrue(workflowStore.selectedWorkflow?.nodes.isEmpty == true)
+            XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("workflows.json")), beforeData)
+            let toolCall = agentStore.snapshot.conversations.first?
+                .messages.flatMap(\.toolCalls).first { $0.id == callID }
+            XCTAssertEqual(toolCall?.status, .rejected)
+            XCTAssertTrue(toolCall?.result?.contains("画布未修改") == true)
+        }
+    }
+
     private func waitUntil(_ condition: @MainActor () -> Bool, timeout: TimeInterval = 3) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !condition() && Date() < deadline {

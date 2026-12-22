@@ -48,6 +48,11 @@ enum ModelEndpointBuilder {
         try endpoint(baseURL: baseURL, suffix: "/chat/completions")
     }
 
+    /// OpenAI Responses API 端点（Codex 架构 Swift 移植的直连模型链路）。
+    static func responses(baseURL: String) throws -> URL {
+        try endpoint(baseURL: baseURL, suffix: "/responses")
+    }
+
     static func messages(baseURL: String) throws -> URL {
         let validated = try ModelEndpointPolicy.validate(baseURL: baseURL)
         var trimmed = validated.absoluteString
@@ -63,7 +68,18 @@ enum ModelEndpointBuilder {
 
     static func models(baseURL: String, provider: ModelProvider) throws -> URL {
         switch provider {
-        case .openAICompatible, .aetherisCloud:
+        case .aetherisCloud:
+            // 推理请求走 /v1/relay/chat/completions；模型目录在 /v1/models。
+            // 从当前中继 baseURL 去掉 /relay，而不是写死官方域名，
+            // 这样 Debug/测试中继与官方配置使用同一套路径规则。
+            let validated = try ModelEndpointPolicy.validate(baseURL: baseURL)
+            var trimmed = validated.absoluteString
+            while trimmed.hasSuffix("/") { trimmed.removeLast() }
+            if trimmed.hasSuffix("/models") { return try url(trimmed) }
+            if trimmed.hasSuffix("/relay") { trimmed.removeLast("/relay".count) }
+            if trimmed.hasSuffix("/v1") { return try url(trimmed + "/models") }
+            return try url(trimmed + "/v1/models")
+        case .openAICompatible:
             return try endpoint(baseURL: baseURL, suffix: "/models")
         case .anthropic:
             let validated = try ModelEndpointPolicy.validate(baseURL: baseURL)
@@ -258,7 +274,8 @@ enum ModelConnectionTester {
             ]
         }
 
-        if apiKey.isEmpty, let host = url.host, !ModelEndpointPolicy.isLoopback(host) {
+        if apiKey.isEmpty, profile.provider != .aetherisCloud,
+           let host = url.host, !ModelEndpointPolicy.isLoopback(host) {
             throw AgentModelError.missingAPIKey
         }
 
@@ -292,7 +309,8 @@ enum ModelConnectionTester {
         timeoutInterval: TimeInterval = 30
     ) async throws -> [String] {
         let url = try ModelEndpointBuilder.models(baseURL: profile.baseURL, provider: profile.provider)
-        if apiKey.isEmpty, let host = url.host, !ModelEndpointPolicy.isLoopback(host) {
+        if apiKey.isEmpty, profile.provider != .aetherisCloud,
+           let host = url.host, !ModelEndpointPolicy.isLoopback(host) {
             throw AgentModelError.missingAPIKey
         }
         let request = try NetworkHelpers.makeGETRequest(
@@ -376,8 +394,11 @@ final class OpenAICompatibleClient: AgentModelClient {
     }
 
     private func credential() async throws -> String {
-        if profile.provider == .aetherisCloud {
-            return try await cloudSession?.validAccessToken() ?? apiKey
+        guard profile.provider == .aetherisCloud else { return apiKey }
+        // 优先个人账户令牌；未登录/恢复中/无本地会话时回落匿名试用，
+        // 不能让 validAccessToken() 的 unauthorized 中断云端请求。
+        if let token = try? await cloudSession?.validAccessToken(), !token.isEmpty {
+            return token
         }
         return apiKey
     }

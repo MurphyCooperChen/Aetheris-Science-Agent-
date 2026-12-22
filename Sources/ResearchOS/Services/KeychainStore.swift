@@ -5,6 +5,8 @@ import Security
 protocol AgentKeychainStoring {
     func save(_ value: String, for profileID: UUID) throws
     func read(for profileID: UUID) throws -> String?
+    /// Presence metadata only. Implementations must not return secret data.
+    func hasSecret(for profileID: UUID) throws -> Bool
     func delete(for profileID: UUID) throws
 }
 
@@ -13,6 +15,9 @@ final class KeychainStore: AgentKeychainStoring {
     static let shared = KeychainStore()
     private init() {}
     private static let service = "local.researchos.agent"
+    /// Process-lifetime plaintext cache for successful reads only. Save and
+    /// delete invalidate entries; OSStatus errors are never cached.
+    private var readCache: [UUID: String] = [:]
 
     func save(_ value: String, for profileID: UUID) throws {
         guard !value.isEmpty else {
@@ -39,9 +44,11 @@ final class KeychainStore: AgentKeychainStoring {
         } else if status != errSecSuccess {
             throw KeychainError.osStatus(status)
         }
+        readCache[profileID] = value
     }
 
     func read(for profileID: UUID) throws -> String? {
+        if let cached = readCache[profileID] { return cached }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -52,10 +59,31 @@ final class KeychainStore: AgentKeychainStoring {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else {
+        guard status == errSecSuccess, let data = result as? Data,
+              let value = String(data: data, encoding: .utf8) else {
             throw KeychainError.osStatus(status)
         }
-        return String(data: data, encoding: .utf8)
+        readCache[profileID] = value
+        return value
+    }
+
+    func hasSecret(for profileID: UUID) throws -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.service,
+            kSecAttrAccount as String: profileID.uuidString,
+            // Attributes avoid requesting/decrypting kSecValueData. This is
+            // only a presence check for the settings UI, not a secret read.
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return false }
+        guard status == errSecSuccess, result is [String: Any] else {
+            throw KeychainError.osStatus(status)
+        }
+        return true
     }
 
     func delete(for profileID: UUID) throws {
@@ -68,6 +96,7 @@ final class KeychainStore: AgentKeychainStoring {
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.osStatus(status)
         }
+        readCache.removeValue(forKey: profileID)
     }
 
     // MARK: Independent secrets (session master key / device signing key)

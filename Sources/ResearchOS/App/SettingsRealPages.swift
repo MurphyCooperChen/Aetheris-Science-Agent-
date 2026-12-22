@@ -38,14 +38,14 @@ struct SettingsProfilePage: View {
                 }
                 Spacer()
                 HStack(spacing: 8) {
-                    SettingsUnavailableButton(title: "编辑", reason: "云端资料编辑尚未开放。")
-                    SettingsUnavailableButton(title: "分享", reason: "公开资料分享尚未开放。")
-                    SettingsUnavailableButton(title: "成就墙", reason: "Aetheris 成就系统尚未开放。")
+                    SettingsUnavailableButton(title: "编辑", reason: "云端资料编辑当前不可用。")
+                    SettingsUnavailableButton(title: "分享", reason: "公开资料分享当前不可用。")
+                    SettingsUnavailableButton(title: "成就墙", reason: "Aetheris 成就系统当前不可用。")
                 }
             }
             .padding(.bottom, 4)
 
-            SettingsGroupCard("真实使用统计") {
+            SettingsGroupCard("本机使用统计 · 本地估算，不是云端积分") {
                 HStack(spacing: 0) {
                     SettingsStatCard(value: "\(stats.missionCount)", title: "研究任务")
                     SettingsStatCard(value: "\(stats.runCount)", title: "运行记录")
@@ -151,11 +151,11 @@ struct SettingsGeneralPage: View {
 
     private var generalContent: some View {
         @Bindable var store = store
-        return SettingsScrollPage(section: .general, subtitle: "只启用会改变真实行为的选项；其余能力明确标注尚未接入。") {
+        return SettingsScrollPage(section: .general, subtitle: "只启用会改变真实行为的选项；其余能力明确标注当前不支持。") {
             SettingsGroupCard("任务与工具") {
-                unavailable("general.sendWhileRunning", icon: "paperplane", title: "运行中发送方式", detail: "设置 Agent 执行期间的新输入默认排队或立即插话。", reason: "运行中消息排队/插话尚未接入。")
-                unavailable("general.slash", icon: "slash.circle", title: "Slash 命令展示方式", detail: "选择 / 菜单显示最近使用、分类或全部能力。", reason: "Slash 命令目录与展示偏好尚未接入。")
-                unavailable("general.autoSkip", icon: "questionmark.circle", title: "问答面板静默跳过", detail: "无人回答时按倒计时自动跳过问答；当前不会自动作出任务决策。", reason: "问答自动跳过尚未接入。")
+                unavailable("general.sendWhileRunning", icon: "paperplane", title: "运行中发送方式", detail: "设置 Agent 执行期间的新输入默认排队或立即插话。", reason: "运行中消息排队/插话当前不支持。")
+                unavailable("general.slash", icon: "slash.circle", title: "Slash 命令展示方式", detail: "选择 / 菜单显示最近使用、分类或全部能力。", reason: "Slash 命令目录与展示偏好当前不支持。")
+                unavailable("general.autoSkip", icon: "questionmark.circle", title: "问答面板静默跳过", detail: "无人回答时按倒计时自动跳过问答；当前不会自动作出任务决策。", reason: "问答自动跳过当前不支持。")
                 row("general.artifactOpen", icon: "doc.text", title: "产物文件默认打开方式", detail: "应用内优先在右侧任务文件区或预览窗口打开；系统默认 App 仍可从每张卡片单独选择。") {
                     Picker("", selection: $store.settings.artifactOpenLocation) {
                         ForEach(ArtifactOpenLocation.allCases) { location in
@@ -187,16 +187,16 @@ struct SettingsGeneralPage: View {
                 row("general.toolDetails", icon: "chevron.left.forwardslash.chevron.right", title: "默认展开工具详情", detail: "控制执行过程中的参数与原始结果默认是否展开。") {
                     SettingsSwitch(isOn: $store.settings.expandToolDetails, accessibilityName: "默认展开工具详情")
                 }
-                unavailable("general.thinking", icon: "sparkles", title: "思考状态", detail: "动画、自定义思考文案与目标轮数尚未接入；运行阶段来自真实运行时状态。", reason: "自定义思考状态尚未接入。")
-                unavailable("general.goalRounds", icon: "target", title: "目标驱动执行", detail: "设置新目标的最大执行轮数；当前普通对话和 Mission 不读取此值。", reason: "目标驱动轮数尚未接入。")
-                unavailable("general.homeGame", icon: "gamecontroller", title: "首页小游戏", detail: "Aetheris 不提供首页游戏。", reason: "首页小游戏尚未开放。")
-                unavailable("general.skillEvolution", icon: "sparkle.magnifyingglass", title: "Skill 自进化建议", detail: "完成任务后分析可复用经验并建议 Skill；当前没有该后端。", reason: "Skill 自进化建议尚未接入。", showsDivider: false)
+                unavailable("general.thinking", icon: "sparkles", title: "思考状态", detail: "动画、自定义思考文案与目标轮数当前不支持；运行阶段来自真实运行时状态。", reason: "自定义思考状态当前不支持。")
+                unavailable("general.goalRounds", icon: "target", title: "目标驱动执行", detail: "设置新目标的最大执行轮数；当前普通对话和 Mission 不读取此值。", reason: "目标驱动轮数当前不支持。")
+                unavailable("general.homeGame", icon: "gamecontroller", title: "首页小游戏", detail: "Aetheris 不提供首页游戏。", reason: "首页小游戏当前不可用。")
+                unavailable("general.skillEvolution", icon: "sparkle.magnifyingglass", title: "Skill 自进化建议", detail: "完成任务后分析可复用经验并建议 Skill；当前没有该后端。", reason: "Skill 自进化建议当前不支持。", showsDivider: false)
             }
 
             SettingsGroupCard("通知") {
-                unavailable("general.notifyCompletion", icon: "bell", title: "轮次完成通知", detail: "Agent 完成一轮后通过系统通知提醒。", reason: "系统轮次完成通知尚未接入。")
-                unavailable("general.notifyApproval", icon: "checkmark.shield", title: "权限请求通知", detail: "需要授权时显示系统通知；当前仅在应用内“需要我”和待批准区域显示。", reason: "系统权限通知尚未接入。")
-                unavailable("general.notifyQuestion", icon: "questionmark.circle", title: "等待回答通知", detail: "任务等待回答时显示系统通知。", reason: "系统等待回答通知尚未接入。")
+                unavailable("general.notifyCompletion", icon: "bell", title: "轮次完成通知", detail: "Agent 完成一轮后通过系统通知提醒。", reason: "系统轮次完成通知当前不支持。")
+                unavailable("general.notifyApproval", icon: "checkmark.shield", title: "权限请求通知", detail: "需要授权时显示系统通知；当前仅在应用内“需要我”和待批准区域显示。", reason: "系统权限通知当前不支持。")
+                unavailable("general.notifyQuestion", icon: "questionmark.circle", title: "等待回答通知", detail: "任务等待回答时显示系统通知。", reason: "系统等待回答通知当前不支持。")
                 row("general.systemSettings", icon: "gear", title: "系统通知设置", detail: "打开 macOS 的 Aetheris 通知设置；实际授权状态由系统管理。", showsDivider: false) {
                     Button("打开系统设置") { SettingsDiagnostics.openNotificationSettings() }
                         .controlSize(.small)
@@ -204,11 +204,11 @@ struct SettingsGeneralPage: View {
             }
 
             SettingsGroupCard("隐私") {
-                unavailable("general.dataSharing", icon: "hand.raised", title: "数据共享", detail: "不会把研究内容用于产品改进；当前没有遥测或内容共享通道。", reason: "数据共享配置尚未接入，当前不发送此类共享数据。", showsDivider: false)
+                unavailable("general.dataSharing", icon: "hand.raised", title: "数据共享", detail: "不会把研究内容用于产品改进；当前没有遥测或内容共享通道。", reason: "数据共享配置当前不支持，当前不发送此类共享数据。", showsDivider: false)
             }
 
             SettingsGroupCard("托盘与菜单栏") {
-                unavailable("general.menuBarIcon", icon: "menubar.rectangle", title: "显示菜单栏图标", detail: "在 macOS 菜单栏提供任务入口与退出操作。", reason: "菜单栏状态项尚未接入。", showsDivider: false)
+                unavailable("general.menuBarIcon", icon: "menubar.rectangle", title: "显示菜单栏图标", detail: "在 macOS 菜单栏提供任务入口与退出操作。", reason: "菜单栏状态项当前不支持。", showsDivider: false)
             }
         }
     }
@@ -258,8 +258,8 @@ struct SettingsNeedsMePage: View {
                 SettingsRow(icon: "bell.badge", title: "开启需要我", detail: "在应用内汇总待批准、失败、中断与等待决策的任务。") {
                     Toggle("", isOn: $store.settings.needsMeEnabled).labelsHidden().toggleStyle(.switch).controlSize(.small)
                 }
-                SettingsRow(icon: "app.badge", title: "显示应用图标角标", detail: "在 Dock 图标上显示需要处理的数量。", availability: .unavailable, reason: "Dock 角标尚未接入；应用内计数仍真实可见。") {
-                    SettingsUnavailableToggle(reason: "Dock 角标尚未接入。")
+                SettingsRow(icon: "app.badge", title: "显示应用图标角标", detail: "在 Dock 图标上显示需要处理的数量。", availability: .unavailable, reason: "Dock 角标当前不支持；应用内计数仍真实可见。") {
+                    SettingsUnavailableToggle(reason: "Dock 角标当前不支持。")
                 }
                 SettingsRow(icon: "checklist", title: "我的任务", detail: "待审批、失败、中断和等待决策的运行与 Mission；“审批”分类由下方开关过滤。") {
                     HStack(spacing: 8) {
@@ -267,8 +267,8 @@ struct SettingsNeedsMePage: View {
                         Toggle("审批", isOn: $store.settings.needsMeShowApprovals).controlSize(.small)
                     }
                 }
-                SettingsRow(icon: "bell.and.waves.left.and.right", title: "我的通知", detail: "扩展管理、讨论、成员和 Issue 等协作通知不存在。", availability: .unavailable, reason: "协作通知服务尚未接入。") {
-                    SettingsUnavailableToggle(reason: "协作通知服务尚未接入。")
+                SettingsRow(icon: "bell.and.waves.left.and.right", title: "我的通知", detail: "扩展管理、讨论、成员和 Issue 等协作通知不存在。", availability: .unavailable, reason: "协作通知服务当前不支持。") {
+                    SettingsUnavailableToggle(reason: "协作通知服务当前不支持。")
                 }
                 SettingsRow(icon: "exclamationmark.octagon", title: "失败与中断运行", detail: "分别过滤失败运行和 App 重启后标记的中断运行。") {
                     HStack(spacing: 8) {
@@ -375,14 +375,14 @@ struct SettingsModesPage: View {
                 }
             }
             SettingsGroupCard("答疑与通用") {
-                SettingsRow(icon: "paintpalette", title: "绑定主题", detail: "按编程/通用或科研/答疑模式绑定不同主题。", availability: .unavailable, reason: "按模式独立绑定主题尚未接入。") {
-                    SettingsUnavailablePicker(title: "跟随外观", reason: "按模式绑定主题尚未接入。")
+                SettingsRow(icon: "paintpalette", title: "绑定主题", detail: "按编程/通用或科研/答疑模式绑定不同主题。", availability: .unavailable, reason: "按模式独立绑定主题当前不支持。") {
+                    SettingsUnavailablePicker(title: "跟随外观", reason: "按模式绑定主题当前不支持。")
                 }
-                SettingsRow(icon: "location", title: "运行位置入口", detail: "Local、Worktree、SSH 和云端运行位置。", availability: .unavailable, reason: "远程与 Worktree 运行位置尚未接入；当前只使用本机工作区。") {
-                    SettingsUnavailableToggle(reason: "运行位置入口尚未接入。")
+                SettingsRow(icon: "location", title: "运行位置入口", detail: "Local、Worktree、SSH 和云端运行位置。", availability: .unavailable, reason: "远程与 Worktree 运行位置当前不支持；当前只使用本机工作区。") {
+                    SettingsUnavailableToggle(reason: "运行位置入口当前不支持。")
                 }
                 SettingsRow(icon: "tag", title: "输入区运行环境标签", detail: "显示本地、Worktree、SSH 和 Git 分支标签。", availability: .unavailable, reason: "没有 Git/SSH/Worktree 环境数据。") {
-                    SettingsUnavailableToggle(reason: "运行环境标签尚未接入。")
+                    SettingsUnavailableToggle(reason: "运行环境标签当前不支持。")
                 }
                 SettingsRow(icon: "checkmark.shield", title: "变更审阅与任务环境", detail: "当前没有 Git 变更审阅；真实审批、路径限制和固定脚本边界位于“执行与安全”。", showsDivider: false) {
                     Button("查看执行安全") { openSettings(.execution) }.controlSize(.small)
@@ -405,8 +405,8 @@ struct SettingsMonitoringPage: View {
                 SettingsRow(icon: "sidebar.right", title: "任务监控形式", detail: "固定在任务右侧；摘要、文件、浏览器、侧边对话、代码变更和终端是六个主入口。") {
                     Text("固定右侧").font(.system(size: 10.5)).foregroundStyle(CodexTheme.secondary)
                 }
-                SettingsRow(icon: "sidebar.right", title: "固定模式默认展示", detail: "进入任务时自动展开或收起右侧监控。", availability: .unavailable, reason: "自动展开偏好尚未接入；可手动打开右侧工作区。", showsDivider: false) {
-                    SettingsUnavailablePicker(title: "默认展示", reason: "默认展开偏好尚未接入。")
+                SettingsRow(icon: "sidebar.right", title: "固定模式默认展示", detail: "进入任务时自动展开或收起右侧监控。", availability: .unavailable, reason: "自动展开偏好当前不支持；可手动打开右侧工作区。", showsDivider: false) {
+                    SettingsUnavailablePicker(title: "默认展示", reason: "默认展开偏好当前不支持。")
                 }
             }
             SettingsGroupCard("进度与上下文") {
@@ -428,8 +428,8 @@ struct SettingsMonitoringPage: View {
             }
             SettingsGroupCard("辅助入口") {
                 read("brain.head.profile", "记忆更新", "任务可更新真实 PROJECT_MEMORY.md；在“记忆”页查看文件。")
-                SettingsRow(icon: "play.rectangle", title: "演示画面", detail: "固定模式中的远程演示或屏幕画面。", availability: .unavailable, reason: "演示画面采集尚未接入。", showsDivider: false) {
-                    SettingsUnavailableToggle(reason: "演示画面尚未接入。")
+                SettingsRow(icon: "play.rectangle", title: "演示画面", detail: "固定模式中的远程演示或屏幕画面。", availability: .unavailable, reason: "演示画面采集当前不支持。", showsDivider: false) {
+                    SettingsUnavailableToggle(reason: "演示画面当前不支持。")
                 }
             }
         }
@@ -454,8 +454,8 @@ struct SettingsMemoryPage: View {
     var body: some View {
         SettingsScrollPage(section: .memory, subtitle: "项目记忆来自各 Mission 的真实 PROJECT_MEMORY.md；不存在跨项目全局记忆后端。") {
             SettingsGroupCard("记忆行为") {
-                SettingsRow(icon: "globe", title: "全局记忆", detail: "跨所有项目读取和更新个人偏好、习惯与长期上下文。", availability: .unavailable, reason: "全局记忆后端尚未接入；模型上下文包不是长期全局记忆。") {
-                    SettingsUnavailableToggle(reason: "全局记忆尚未接入。")
+                SettingsRow(icon: "globe", title: "全局记忆", detail: "跨所有项目读取和更新个人偏好、习惯与长期上下文。", availability: .unavailable, reason: "全局记忆后端当前不支持；模型上下文包不是长期全局记忆。") {
+                    SettingsUnavailableToggle(reason: "全局记忆当前不支持。")
                 }
                 SettingsRow(icon: "folder.badge.gearshape", title: "项目记忆", detail: "任务执行时自动更新当前 Mission 的项目记忆；此处只读文件元数据，不把它描述为全局记忆。", showsDivider: false) {
                     Text("真实文件").font(.system(size: 10)).foregroundStyle(CodexTheme.green)
@@ -537,11 +537,11 @@ struct SettingsDataImportPage: View {
                 }
             }
             SettingsGroupCard("格式边界") {
-                SettingsRow(icon: "doc", title: "DOCX / XLSX / PPTX", detail: "可在任务文件中使用 macOS QuickLook 本地预览；不会进入 PDF/CSV 文献或数据集索引，也不代表模型已读取正文。", availability: .unavailable, reason: "Office 正文抽取、检索与引用尚未接入。") {
-                    SettingsUnavailableButton(title: "导入索引", reason: "Office 正文抽取与索引尚未接入；可在任务文件中预览。")
+                SettingsRow(icon: "doc", title: "DOCX / XLSX / PPTX", detail: "可在任务文件中使用 macOS QuickLook 本地预览；不会进入 PDF/CSV 文献或数据集索引，也不代表模型已读取正文。", availability: .unavailable, reason: "Office 正文抽取、检索与引用当前不支持。") {
+                    SettingsUnavailableButton(title: "导入索引", reason: "Office 正文抽取与索引当前不支持；可在任务文件中预览。")
                 }
-                SettingsRow(icon: "square.and.arrow.down", title: "其他格式", detail: "Markdown、文本、JSON、源代码与图片可在任务文件中预览，但不会自动加入文献/数据集库。", availability: .unavailable, reason: "该格式的资料索引与模型读取链路尚未接入。", showsDivider: false) {
-                    SettingsUnavailableButton(title: "导入索引", reason: "该格式尚未接入资料索引。")
+                SettingsRow(icon: "square.and.arrow.down", title: "其他格式", detail: "Markdown、文本、JSON、源代码与图片可在任务文件中预览，但不会自动加入文献/数据集库。", availability: .unavailable, reason: "该格式的资料索引与模型读取链路当前不支持。", showsDivider: false) {
+                    SettingsUnavailableButton(title: "导入索引", reason: "该格式当前不支持资料索引。")
                 }
             }
             SettingsGroupCard("最近导入") {
@@ -635,11 +635,11 @@ struct SettingsNetworkPage: View {
                 SettingsRow(icon: "network", title: "跟随系统", detail: "URLSession 使用 macOS 系统代理配置；此处不声称存在独立代理。") {
                     Text("系统默认").font(.system(size: 10.5)).foregroundStyle(CodexTheme.secondary)
                 }
-                SettingsRow(icon: "slider.horizontal.3", title: "自定义代理", detail: "手动配置 HTTP/SOCKS 代理、认证或绕过规则。", availability: .unavailable, reason: "自定义代理配置尚未接入。") {
-                    SettingsUnavailablePicker(title: "未接入", reason: "自定义代理尚未接入。")
+                SettingsRow(icon: "slider.horizontal.3", title: "自定义代理", detail: "手动配置 HTTP/SOCKS 代理、认证或绕过规则。", availability: .unavailable, reason: "自定义代理配置当前不支持。") {
+                    SettingsUnavailablePicker(title: "未接入", reason: "自定义代理当前不支持。")
                 }
                 SettingsRow(icon: "square.and.arrow.down", title: "保存配置", detail: "保存独立网络与代理设置。", availability: .unavailable, reason: "没有可保存的自定义网络配置。", showsDivider: false) {
-                    SettingsUnavailableButton(title: "保存", reason: "自定义网络配置尚未接入。")
+                    SettingsUnavailableButton(title: "保存", reason: "自定义网络配置当前不支持。")
                 }
             }
             if !devices.isEmpty {

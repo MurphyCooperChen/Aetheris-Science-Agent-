@@ -39,6 +39,15 @@ struct ModelPickerControl: View {
 
             if let selected, selected.supportsReasoning {
                 reasoningControl(selected)
+            } else if let selected {
+                // MiMo 等模型服务端声明固定推理强度、无可调档位；
+                // 显示一个不可点的标记，避免用户以为功能缺失或按钮被隐藏。
+                Text("思考强度固定")
+                    .font(.system(size: 9))
+                    .foregroundStyle(CodexTheme.tertiary)
+                    .padding(.horizontal, 6)
+                    .frame(height: 24)
+                    .help("\(selected.name) 使用固定的推理强度，服务端未提供可调档位。")
             }
         }
     }
@@ -145,90 +154,93 @@ struct ModelPickerControl: View {
     }
 
     private func reasoningPopover(_ profile: ModelProfile, effort: ReasoningEffort) -> some View {
-        ScrollView {
-            VStack(spacing: 10) {
-                HStack {
-                    Text("思考强度")
-                        .font(.system(size: 12, weight: .semibold))
-                    Spacer()
-                    Text("等级同时影响上下文预算与工具步数")
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(CodexTheme.tertiary)
-                }
-                ForEach(profile.availableReasoningEfforts) { level in
-                    reasoningLevelCard(profile, level: level, selected: level == effort)
-                }
-                Text("当前上游仅接受 high/max：轻度/中映射为 high，最高/Ultra 映射为 max；额外差异体现在注入上下文与工具步数。")
+        let levels = profile.availableReasoningEfforts
+        let index = Double(levels.firstIndex(of: effort) ?? 0)
+        let count = Double(max(1, levels.count - 1))
+        let tint: Color = effort == .ultra ? Color(red: 0.55, green: 0.36, blue: 0.98) : CodexTheme.accent
+
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Text("思考强度")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text("影响上下文预算与工具步数")
                     .font(.system(size: 8.5))
                     .foregroundStyle(CodexTheme.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(14)
-        }
-        .frame(width: 330, height: 520)
-        .background(CodexTheme.background)
-    }
-
-    private func reasoningLevelCard(_ profile: ModelProfile, level: ReasoningEffort, selected: Bool) -> some View {
-        let index = Double(profile.availableReasoningEfforts.firstIndex(of: level) ?? 0)
-        let count = Double(max(1, profile.availableReasoningEfforts.count - 1))
-        let tint: Color = level == .ultra ? Color(red: 0.55, green: 0.36, blue: 0.98) : CodexTheme.accent
-        return VStack(spacing: 7) {
-            HStack {
-                Image(systemName: "bolt")
-                    .font(.system(size: 12))
-                    .foregroundStyle(selected ? tint : CodexTheme.tertiary)
-                Spacer()
-                Button {
-                    agentStore.updateReasoningEffort(level, for: profile)
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(level.title).font(.system(size: 12, weight: .semibold))
-                        Image(systemName: "chevron.right").font(.system(size: 7))
-                    }
-                    .foregroundStyle(selected ? tint : CodexTheme.secondary)
-                }
-                .buttonStyle(.plain)
-                Spacer()
                 Button {
                     agentStore.updateReasoningEffort(.high, for: profile)
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
                         .font(.system(size: 10))
-                        .foregroundStyle(CodexTheme.tertiary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .foregroundStyle(CodexTheme.tertiary)
                 .help("重置为高")
             }
-            Text(profile.displayName ?? profile.name)
-                .font(.system(size: 9.5))
-                .foregroundStyle(CodexTheme.secondary)
-            Slider(
-                value: Binding(
-                    get: { index },
-                    set: { newValue in
-                        let levels = profile.availableReasoningEfforts
-                        let position = min(max(Int(newValue.rounded()), 0), levels.count - 1)
-                        agentStore.updateReasoningEffort(levels[position], for: profile)
+
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(tint)
+                Text(effort.title)
+                    .font(.system(size: 18, weight: .semibold, design: .rounded))
+                    .foregroundStyle(CodexTheme.text)
+                Text(profile.displayName ?? profile.name)
+                    .font(.system(size: 9))
+                    .foregroundStyle(CodexTheme.tertiary)
+                    .lineLimit(1)
+            }
+
+            VStack(spacing: 5) {
+                Slider(
+                    value: Binding(
+                        get: { index },
+                        set: { newValue in
+                            let position = min(max(Int(newValue.rounded()), 0), levels.count - 1)
+                            agentStore.updateReasoningEffort(levels[position], for: profile)
+                        }
+                    ),
+                    in: 0...count,
+                    step: 1
+                )
+                .tint(tint)
+                .accessibilityLabel("思考程度")
+                .accessibilityValue(effort.title)
+
+                HStack(spacing: 0) {
+                    ForEach(Array(levels.enumerated()), id: \.element.id) { _, level in
+                        Button {
+                            agentStore.updateReasoningEffort(level, for: profile)
+                        } label: {
+                            Text(level.title)
+                                .font(.system(size: 8.5, weight: level == effort ? .semibold : .regular))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .foregroundStyle(level == effort ? tint : CodexTheme.tertiary)
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("思考程度：\(level.title)")
                     }
-                ),
-                in: 0...count,
-                step: 1
-            )
-            .tint(tint)
-            .accessibilityLabel("思考程度：\(level.title)")
-            Text(levelHelp(level))
+                }
+            }
+
+            Text(levelHelp(effort))
+                .font(.system(size: 9))
+                .foregroundStyle(CodexTheme.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text("当前上游仅接受 high/max：轻度/中映射为 high，最高/Ultra 映射为 max；额外差异体现在注入上下文与工具步数。")
                 .font(.system(size: 8.5))
                 .foregroundStyle(CodexTheme.tertiary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(10)
-        .background(selected ? tint.opacity(0.08) : CodexTheme.subtleFill.opacity(0.55),
-                    in: RoundedRectangle(cornerRadius: 9))
-        .overlay {
-            RoundedRectangle(cornerRadius: 9)
-                .stroke(selected ? tint.opacity(0.45) : CodexTheme.border.opacity(0.6))
-        }
+        .padding(14)
+        .frame(width: 330)
+        .background(CodexTheme.background)
     }
 
     private func levelHelp(_ level: ReasoningEffort) -> String {

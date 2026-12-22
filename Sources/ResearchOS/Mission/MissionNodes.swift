@@ -95,7 +95,7 @@ private struct MissionCodeExecutor: WorkflowNodeExecutor {
         let upstream = ResearchNodeInputs.all(context.inputs).values
             .compactMap { $0.payload.textContent }
             .joined(separator: "\n\n")
-        let client = try context.missionClientProvider?(node) ?? { throw WorkflowExecutionError.noModel }()
+        let client = try await context.missionClientProvider?(node) ?? { throw WorkflowExecutionError.noModel }()
         let system = """
         你是跨学科研究代码执行器。只输出一个 Python 代码块，不要解释。
         代码将在无网络、仅可写当前 Mission 目录的沙箱中运行。
@@ -239,7 +239,7 @@ private struct MissionEvidenceExecutor: WorkflowNodeExecutor {
             .compactMap { $0.payload.textContent }
             .joined(separator: "\n\n")
         let instruction = node.parameters["instruction"]?.stringValue ?? "基于上游检索结果生成证据矩阵"
-        let client = try context.missionClientProvider?(node) ?? { throw WorkflowExecutionError.noModel }()
+        let client = try await context.missionClientProvider?(node) ?? { throw WorkflowExecutionError.noModel }()
         let system = """
         你是证据核验器。只输出 JSON：
         {"items":[{"claim":"...","sourceIDs":["DOI 或来源ID"],"stance":"support|against|neutral","detail":"..."}]}

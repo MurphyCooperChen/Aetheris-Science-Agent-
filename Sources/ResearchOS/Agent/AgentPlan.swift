@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 // MARK: - Conversational plan
 
@@ -22,6 +23,8 @@ struct AgentPlanStep: Identifiable, Codable, Equatable {
     var toolCallIDs: [String]
     var outputSummary: String
     var updatedAt: Date
+    /// 计划步骤落到画布后的节点 ID；旧会话缺省为 nil。
+    var canvasNodeID: UUID?
 
     init(
         id: UUID = UUID(),
@@ -43,6 +46,7 @@ struct AgentPlanStep: Identifiable, Codable, Equatable {
         self.toolCallIDs = []
         self.outputSummary = ""
         self.updatedAt = Date()
+        self.canvasNodeID = nil
     }
 }
 
@@ -146,6 +150,7 @@ enum AgentPlanEngine {
                 merged.steps[index].status = old.status
                 merged.steps[index].toolCallIDs = old.toolCallIDs
                 merged.steps[index].outputSummary = old.outputSummary
+                merged.steps[index].canvasNodeID = old.canvasNodeID
             }
         }
         for index in merged.steps.indices {
@@ -165,6 +170,7 @@ enum AgentPlanEngine {
                 revised.steps[index].status = old.status
                 revised.steps[index].toolCallIDs = old.toolCallIDs
                 revised.steps[index].outputSummary = old.outputSummary
+                revised.steps[index].canvasNodeID = old.canvasNodeID
             }
         }
         plan = revised
@@ -240,6 +246,234 @@ enum AgentPlanEngine {
         }
         guard let first = text.firstIndex(of: "{"), let last = text.lastIndex(of: "}"), first < last else { return nil }
         return String(text[first...last])
+    }
+}
+
+// MARK: - Plan ↔ canvas bridge
+
+/// Builds an additive canvas diff from an approved conversational plan.
+/// Existing node layout and parameters are never rewritten by this bridge.
+enum AgentPlanCanvasBridge {
+    static let sourceStepParameter = "source_plan_step_id"
+    static let planIDParameter = "source_plan_id"
+    static let legacyPrefix = "plan-step-"
+
+    struct BuildResult {
+        var arguments: [String: Any]
+        /// Step UUID string -> node UUID for both recovered and newly added nodes.
+        var nodeIDsByStepID: [String: UUID]
+        var newStepIDs: [UUID]
+        var skippedMappedSteps: Int
+        var unresolvedDependencies: [String]
+    }
+
+    static func stepToken(_ step: AgentPlanStep) -> String {
+        "plan-step-\(step.id.uuidString)"
+    }
+
+    static func stepID(from planStepID: String, plan: AgentPlan) -> UUID? {
+        if let uuid = UUID(uuidString: planStepID),
+           plan.steps.contains(where: { $0.id == uuid }) { return uuid }
+        if planStepID.hasPrefix(legacyPrefix) {
+            let raw = String(planStepID.dropFirst(legacyPrefix.count))
+            if let uuid = UUID(uuidString: raw),
+               plan.steps.contains(where: { $0.id == uuid }) { return uuid }
+            if let index = Int(raw), plan.steps.indices.contains(index) {
+                return plan.steps[index].id
+            }
+        }
+        if let index = Int(planStepID), plan.steps.indices.contains(index) {
+            return plan.steps[index].id
+        }
+        return nil
+    }
+
+    @MainActor
+    static func makeProposal(
+        plan: AgentPlan,
+        workflow: ResearchWorkflow,
+        registry: WorkflowNodeRegistry = .shared,
+        startX: Double = 80,
+        startY: Double = 100
+    ) throws -> BuildResult {
+        guard let analysisDefinition = registry.definition(for: "agent_analysis") else {
+            throw AgentCanvasError.unregisteredNodeType("agent_analysis")
+        }
+        var nodeIDs: [UUID: UUID] = [:]
+        for step in plan.steps {
+            if let mapped = step.canvasNodeID, workflow.node(mapped) != nil {
+                nodeIDs[step.id] = mapped
+            } else if step.canvasNodeID != nil {
+                // The node was deleted; treat the stale mapping as absent so
+                // this action can regenerate it instead of targeting thin air.
+                nodeIDs.removeValue(forKey: step.id)
+            }
+        }
+        // Recover mappings after an app restart even if the conversation's
+        // optional canvasNodeID was not persisted by an older build.
+        for node in workflow.nodes {
+            guard let raw = node.parameters[sourceStepParameter]?.stringValue,
+                  let stepID = UUID(uuidString: raw),
+                  plan.steps.contains(where: { $0.id == stepID }) else { continue }
+            nodeIDs[stepID] = node.id
+        }
+
+        var nodes: [[String: Any]] = []
+        var proposedNodeValues: [UUID: WorkflowNode] = [:]
+        var newStepIDs: [UUID] = []
+        var skipped = 0
+        for (index, step) in plan.steps.enumerated() {
+            if nodeIDs[step.id] != nil {
+                skipped += 1
+                continue
+            }
+            let nodeID = deterministicUUID("\(workflow.id.uuidString)|\(plan.id.uuidString)|\(step.id.uuidString)")
+            if let existing = workflow.node(nodeID) {
+                guard existing.parameters[sourceStepParameter]?.stringValue == step.id.uuidString else {
+                    throw AgentCanvasError.duplicateNodeID(nodeID.uuidString)
+                }
+                nodeIDs[step.id] = nodeID
+                skipped += 1
+                continue
+            }
+            let instruction = [step.instruction, "来源：对话计划第 \(index + 1) 步；执行前核对上游输入与项目上下文。"]
+                .filter { !$0.isEmpty }.joined(separator: "\n\n")
+            let originX = max(startX, (workflow.nodes.map { $0.x + $0.width }.max() ?? startX - 80) + 80)
+            nodes.append([
+                "id": nodeID.uuidString,
+                "kind": "agent_analysis",
+                "title": String(step.title.prefix(120)),
+                "x": originX + Double((newStepIDs.count % 3) * 300),
+                "y": startY + Double((newStepIDs.count / 3) * 230),
+                "parameters": [
+                    "instruction": instruction,
+                    sourceStepParameter: step.id.uuidString,
+                    planIDParameter: plan.id.uuidString
+                ]
+            ])
+            proposedNodeValues[nodeID] = WorkflowNode(
+                id: nodeID,
+                kind: "agent_analysis",
+                title: step.title,
+                x: 0,
+                y: 0,
+                parameters: [
+                    "instruction": .string(instruction),
+                    sourceStepParameter: .string(step.id.uuidString),
+                    planIDParameter: .string(plan.id.uuidString)
+                ],
+                inputs: analysisDefinition.inputs,
+                outputs: analysisDefinition.outputs
+            )
+            nodeIDs[step.id] = nodeID
+            newStepIDs.append(step.id)
+        }
+
+        let existingEdgeKeys = Set(workflow.edges.map { edge in
+            edgeKey(source: edge.sourceNodeID, sourcePort: edge.sourcePortID,
+                    target: edge.targetNodeID, targetPort: edge.targetPortID)
+        })
+        var edges: [[String: Any]] = []
+        var edgeKeys = existingEdgeKeys
+        var unresolved: [String] = []
+        for step in plan.steps {
+            guard let targetID = nodeIDs[step.id],
+                  let target = graphNode(id: targetID, workflow: workflow, proposedNodes: proposedNodeValues) else { continue }
+            for dependencyID in step.dependsOn {
+                guard let sourceID = nodeIDs[dependencyID], sourceID != targetID,
+                      let source = graphNode(id: sourceID, workflow: workflow, proposedNodes: proposedNodeValues) else { continue }
+                // Any existing edge between the two nodes satisfies the plan
+                // dependency; do not stack semantically duplicate cables.
+                let alreadyConnected = workflow.edges.contains {
+                    $0.sourceNodeID == sourceID && $0.targetNodeID == targetID
+                } || edges.contains { raw in
+                    raw["source_node_id"] as? String == sourceID.uuidString
+                        && raw["target_node_id"] as? String == targetID.uuidString
+                }
+                if alreadyConnected { continue }
+                guard let connection = compatibleConnection(from: source, to: target, workflow: workflow, plannedEdges: edges) else {
+                    unresolved.append("\(source.title) → \(target.title)")
+                    continue
+                }
+                let key = edgeKey(source: sourceID, sourcePort: connection.sourcePort,
+                                  target: targetID, targetPort: connection.targetPort)
+                guard !edgeKeys.contains(key) else { continue }
+                edgeKeys.insert(key)
+                edges.append([
+                    "id": deterministicUUID("\(workflow.id.uuidString)|plan-edge|\(sourceID.uuidString)|\(source.outputs.first?.id ?? "")|\(targetID.uuidString)|\(connection.targetPort)").uuidString,
+                    "source_node_id": sourceID.uuidString,
+                    "source_port": connection.sourcePort,
+                    "target_node_id": targetID.uuidString,
+                    "target_port": connection.targetPort
+                ])
+            }
+        }
+
+        var arguments: [String: Any] = [:]
+        if !nodes.isEmpty { arguments["nodes"] = nodes }
+        if !edges.isEmpty { arguments["edges"] = edges }
+        return BuildResult(
+            arguments: arguments,
+            nodeIDsByStepID: Dictionary(uniqueKeysWithValues: plan.steps.compactMap { step in
+                nodeIDs[step.id].map { (step.id.uuidString, $0) }
+            }),
+            newStepIDs: newStepIDs,
+            skippedMappedSteps: skipped,
+            unresolvedDependencies: Array(Set(unresolved)).sorted()
+        )
+    }
+
+    private static func graphNode(
+        id: UUID,
+        workflow: ResearchWorkflow,
+        proposedNodes: [UUID: WorkflowNode]
+    ) -> WorkflowNode? {
+        workflow.node(id) ?? proposedNodes[id]
+    }
+
+    private static func compatibleConnection(
+        from source: WorkflowNode,
+        to target: WorkflowNode,
+        workflow: ResearchWorkflow,
+        plannedEdges: [[String: Any]]
+    ) -> (sourcePort: String, targetPort: String)? {
+        let preferredInputOrder = ["documents", "tables", "dataset", "report", "text", "paper_refs", "dataset_refs", "citations"]
+        let inputs = target.inputs.enumerated().sorted { lhs, rhs in
+            let lhsRank = preferredInputOrder.firstIndex(of: lhs.element.id) ?? preferredInputOrder.count
+            let rhsRank = preferredInputOrder.firstIndex(of: rhs.element.id) ?? preferredInputOrder.count
+            if lhsRank != rhsRank { return lhsRank < rhsRank }
+            if lhs.element.isRequired != rhs.element.isRequired { return lhs.element.isRequired && !rhs.element.isRequired }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+        for input in inputs {
+            guard !input.id.isEmpty else { continue }
+            let occupied = workflow.edges.contains { $0.targetNodeID == target.id && $0.targetPortID == input.id }
+                || plannedEdges.contains {
+                    $0["target_node_id"] as? String == target.id.uuidString
+                        && $0["target_port"] as? String == input.id
+                }
+            if occupied && !input.allowsMultipleConnections { continue }
+            for output in source.outputs where input.kind.accepts(output.kind) {
+                if input.kind == .control || output.kind == .control { continue }
+                return (output.id, input.id)
+            }
+        }
+        return nil
+    }
+
+    private static func edgeKey(source: UUID, sourcePort: String, target: UUID, targetPort: String) -> String {
+        "\(source.uuidString)|\(sourcePort)|\(target.uuidString)|\(targetPort)"
+    }
+
+    private static func deterministicUUID(_ text: String) -> UUID {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        var formatted = ""
+        for (index, character) in hex.enumerated() {
+            if index == 8 || index == 12 || index == 16 || index == 20 { formatted.append("-") }
+            formatted.append(character)
+        }
+        return UUID(uuidString: formatted) ?? UUID()
     }
 }
 

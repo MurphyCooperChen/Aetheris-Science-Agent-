@@ -34,6 +34,11 @@ final class AgentStore {
     var writeGate: WorkspaceWriteGate?
     private let paths: WorkspacePaths?
     private let keychain: any AgentKeychainStoring
+    /// Plaintext exists only in memory after an explicit Keychain read. The
+    /// key includes the validated origin so changing providers cannot reuse
+    /// a secret for a different endpoint.
+    private var apiKeyCache: [UUID: (origin: String, value: String)] = [:]
+    private var apiKeyPresenceCache: [UUID: (origin: String, present: Bool)] = [:]
 
     init(
         storageDirectory: URL? = nil,
@@ -212,6 +217,27 @@ final class AgentStore {
         updated.updatedAt = Date()
         snapshot.conversations[index] = updated
         save()
+    }
+
+    /// Persists plan/canvas mappings before reporting a batch as complete.
+    /// The in-memory conversation is restored if the atomic snapshot write fails.
+    func updateOrThrow(_ conversation: AgentConversation) throws {
+        guard let index = snapshot.conversations.firstIndex(where: { $0.id == conversation.id }) else {
+            throw AgentStoreError.persistence("要更新的会话不存在")
+        }
+        var updated = conversation
+        updated.updatedAt = Date()
+        let previous = snapshot.conversations[index]
+        snapshot.conversations[index] = updated
+        do {
+            try writeSnapshot()
+            lastError = nil
+        } catch {
+            snapshot.conversations[index] = previous
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            lastError = "无法保存 Agent 会话：\(message)"
+            throw AgentStoreError.persistence(message)
+        }
     }
 
     func renameConversation(id: UUID, title: String) {
@@ -434,27 +460,53 @@ final class AgentStore {
         let oldProfile = snapshot.profiles[index]
         let oldValidated = try ModelEndpointPolicy.validate(baseURL: oldProfile.baseURL)
         let previousOrigin = try trustedOrigin(for: oldProfile, validatedURL: oldValidated)
-        let oldKey = try keychain.read(for: profile.id)
         let originChanged = previousOrigin != newOrigin
 
         let suppliedKey = apiKey?.isEmpty == false ? apiKey : nil
-        if originChanged, suppliedKey == nil, oldKey?.isEmpty == false, !confirmOriginChange {
+        // Metadata presence is enough to decide whether an origin change
+        // needs explicit confirmation. Do not decrypt the old secret just to
+        // rename a model or save an unrelated setting.
+        let hasExistingKey = try keychain.hasSecret(for: profile.id)
+        if originChanged, suppliedKey == nil, hasExistingKey, !confirmOriginChange {
             throw AgentStoreError.credentialOriginChanged(previous: previousOrigin, current: newOrigin)
         }
         if profile.provider == .aetherisCloud {
             _ = try ConnectionPolicy.validateCloudModelBaseURL(profile.baseURL)
         }
 
-        try keychain.save(suppliedKey ?? oldKey ?? "", for: profile.id)
-        var trustedProfile = profile
-        trustedProfile.credentialOrigin = newOrigin
-        snapshot.profiles[index] = trustedProfile
-        do {
-            try saveProfiles()
-        } catch {
-            snapshot.profiles[index] = oldProfile
-            try? restoreKeychain(oldKey, for: profile.id)
-            throw error
+        if let suppliedKey {
+            let oldKey = try keychain.read(for: profile.id)
+            try keychain.save(suppliedKey, for: profile.id)
+            apiKeyCache[profile.id] = (newOrigin, suppliedKey)
+            apiKeyPresenceCache[profile.id] = (newOrigin, true)
+            var trustedProfile = profile
+            trustedProfile.credentialOrigin = newOrigin
+            snapshot.profiles[index] = trustedProfile
+            do {
+                try saveProfiles()
+            } catch {
+                snapshot.profiles[index] = oldProfile
+                try? restoreKeychain(oldKey, for: profile.id)
+                invalidateAPIKeyCache(for: profile.id)
+                throw error
+            }
+        } else {
+            // Blank field means "keep the existing Keychain item untouched".
+            // In particular, do not read+write it back on every settings save.
+            var trustedProfile = profile
+            trustedProfile.credentialOrigin = newOrigin
+            snapshot.profiles[index] = trustedProfile
+            if let cached = apiKeyCache[profile.id], cached.origin != newOrigin {
+                invalidateAPIKeyCache(for: profile.id)
+            } else if let cached = apiKeyPresenceCache[profile.id], cached.origin != newOrigin {
+                invalidateAPIKeyCache(for: profile.id)
+            }
+            do {
+                try saveProfiles()
+            } catch {
+                snapshot.profiles[index] = oldProfile
+                throw error
+            }
         }
     }
 
@@ -480,6 +532,7 @@ final class AgentStore {
     func deleteProfile(_ profile: ModelProfile) {
         guard writeGate?.isActive != false else { return }
         try? keychain.delete(for: profile.id)
+        invalidateAPIKeyCache(for: profile.id)
         snapshot.profiles.removeAll { $0.id == profile.id }
         if snapshot.selectedProfileID == profile.id {
             snapshot.selectedProfileID = snapshot.profiles.first?.id
@@ -488,8 +541,6 @@ final class AgentStore {
     }
 
     func apiKey(for profile: ModelProfile) throws -> String {
-        let storedKey = try keychain.read(for: profile.id) ?? ""
-        guard !storedKey.isEmpty else { return "" }
         let validated = try ModelEndpointPolicy.validate(baseURL: profile.baseURL)
         let currentOrigin = try ConnectionPolicy.origin(from: validated).description
         guard let index = snapshot.profiles.firstIndex(where: { $0.id == profile.id }) else {
@@ -499,8 +550,17 @@ final class AgentStore {
         let savedURL = try ModelEndpointPolicy.validate(baseURL: savedProfile.baseURL)
         let trustedOrigin = try trustedOrigin(for: savedProfile, validatedURL: savedURL)
         guard trustedOrigin == currentOrigin else {
+            // Do not keep a previously read secret usable after an origin or
+            // profile mutation invalidates it.
+            invalidateAPIKeyCache(for: profile.id)
             throw AgentStoreError.credentialOriginUntrusted
         }
+        if let cached = apiKeyCache[profile.id], cached.origin == currentOrigin {
+            return cached.value
+        }
+        let storedKey = try keychain.read(for: profile.id) ?? ""
+        apiKeyCache[profile.id] = (currentOrigin, storedKey)
+        apiKeyPresenceCache[profile.id] = (currentOrigin, !storedKey.isEmpty)
         return storedKey
     }
 
@@ -508,18 +568,29 @@ final class AgentStore {
     /// origin reports false so the UI prompts for re-entry rather than
     /// displaying the old key as usable.
     func hasAPIKey(for profile: ModelProfile) throws -> Bool {
-        let key = try keychain.read(for: profile.id)
-        guard let key, !key.isEmpty else { return false }
-        do {
-            _ = try apiKey(for: profile)
-            return true
-        } catch AgentStoreError.credentialOriginUntrusted {
-            return false
+        // Validate origin metadata first, without reading secret bytes. A
+        // changed/untrusted endpoint must not show the old key as usable.
+        let validated = try ModelEndpointPolicy.validate(baseURL: profile.baseURL)
+        let currentOrigin = try ConnectionPolicy.origin(from: validated).description
+        guard let index = snapshot.profiles.firstIndex(where: { $0.id == profile.id }) else { return false }
+        let savedProfile = snapshot.profiles[index]
+        let savedURL = try ModelEndpointPolicy.validate(baseURL: savedProfile.baseURL)
+        let trustedOrigin = try trustedOrigin(for: savedProfile, validatedURL: savedURL)
+        guard trustedOrigin == currentOrigin else { return false }
+        if let cached = apiKeyCache[profile.id], cached.origin == currentOrigin {
+            return !cached.value.isEmpty
         }
+        if let cached = apiKeyPresenceCache[profile.id], cached.origin == currentOrigin {
+            return cached.present
+        }
+        let present = try keychain.hasSecret(for: profile.id)
+        apiKeyPresenceCache[profile.id] = (currentOrigin, present)
+        return present
     }
 
     func removeAPIKey(for profile: ModelProfile) throws {
         try keychain.delete(for: profile.id)
+        invalidateAPIKeyCache(for: profile.id)
         guard let index = snapshot.profiles.firstIndex(where: { $0.id == profile.id }) else { return }
         snapshot.profiles[index].credentialOrigin = nil
         try saveProfiles()
@@ -536,6 +607,11 @@ final class AgentStore {
     func clearAuditEvents() {
         snapshot.audit.removeAll()
         save()
+    }
+
+    private func invalidateAPIKeyCache(for profileID: UUID) {
+        apiKeyCache.removeValue(forKey: profileID)
+        apiKeyPresenceCache.removeValue(forKey: profileID)
     }
 
     private func trustedOrigin(for profile: ModelProfile, validatedURL: URL) throws -> String {

@@ -21,7 +21,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.7.0</string>
 	<key>CFBundleVersion</key>
-	<string>11</string>
+	<string>16</string>
 	<key>AetherisReleasePaused</key>
 	<false/>
 	<key>AetherisUpdateChannel</key>
@@ -50,6 +50,10 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Aetheris local research workspace</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>用于把你的研究目标和应用指令语音转成文字；应用不保存录音，支持时优先在设备端识别。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>用于将中文语音指令转换为文字，以控制研究流程、画布和界面。</string>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
 </dict>

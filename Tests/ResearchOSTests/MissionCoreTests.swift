@@ -173,6 +173,26 @@ final class MissionPlannerTests: XCTestCase {
         ))
     }
 
+    func testDirectToolOperationsAndLongOrdinaryChatDoNotAutostartMission() {
+        let first = "请在同一个任务里依次执行两条 shell 命令，不要合并：先执行 echo aetheris-first-ok，再执行 echo aetheris-second-ok。两条都必须实际运行，然后把两行输出原样告诉我。不要读写任何文件。"
+        XCTAssertFalse(ResearchMissionTrigger.shouldStart(
+            mode: "research", text: first, messageCount: 0, hasMission: false, hasResources: false
+        ))
+        let second = "分两次调用 shell 工具，第一次运行 echo aetheris-first-ok，第二次运行 echo aetheris-second-ok，最后告诉我两行输出。"
+        XCTAssertFalse(ResearchMissionTrigger.shouldStart(
+            mode: "research", text: second, messageCount: 0, hasMission: false, hasResources: false
+        ))
+        let longOrdinary = String(repeating: "请把这段普通说明处理得清楚一些，", count: 7) + "最后给出简短结论。"
+        XCTAssertGreaterThanOrEqual(longOrdinary.count, 110)
+        XCTAssertFalse(ResearchMissionTrigger.shouldStart(
+            mode: "research", text: longOrdinary, messageCount: 0, hasMission: false, hasResources: false
+        ))
+        XCTAssertTrue(ResearchMissionTrigger.shouldStart(
+            mode: "research", text: "请调研阿司匹林合成路线并比较证据，最后给出参考文献。",
+            messageCount: 0, hasMission: false, hasResources: false
+        ))
+    }
+
     func testEvidenceOnlySelectionStillExportsEvidence() {
         let selection = MissionDeliverableSelection(items: [])
         XCTAssertEqual(selection.exportKinds, ["evidence"])
@@ -471,5 +491,34 @@ final class MissionStoreTests: XCTestCase {
         let files = try FileManager.default.contentsOfDirectory(atPath: root.path)
         XCTAssertFalse(files.contains("missions.json"))
         XCTAssertTrue(files.contains { $0.hasPrefix("missions-corrupt-") && $0.hasSuffix(".json") })
+    }
+
+    func testFailedQuarantineBlocksSaveSoOriginalBytesSurvive() throws {
+        // Review P2-3: when the corrupt archive cannot be moved aside (name
+        // collision), a later save must not overwrite the recoverable bytes
+        // with an empty list.
+        let (_, root) = try makeStore()
+        let file = root.appendingPathComponent("missions.json")
+        let original = Data("{ broken but recoverable".utf8)
+        try original.write(to: file)
+
+        // Occupy every plausible quarantine target name around "now" so the
+        // moveItem inside MissionStore.load() fails deterministically.
+        let formatter = ISO8601DateFormatter()
+        for offset in -2...5 {
+            let date = Date().addingTimeInterval(TimeInterval(offset))
+            let name = "missions-corrupt-\(formatter.string(from: date)).json"
+            try FileManager.default.createDirectory(
+                at: root.appendingPathComponent(name),
+                withIntermediateDirectories: true
+            )
+        }
+
+        let store = MissionStore(storageDirectory: root)
+        XCTAssertNotNil(store.lastError)
+        XCTAssertTrue(store.lastError?.contains("暂停写入") == true, "必须明确提示已暂停写入")
+
+        store.upsert(ResearchMission(question: "不应写盘"))
+        XCTAssertEqual(try Data(contentsOf: file), original, "原始损坏文件必须原样保留")
     }
 }

@@ -38,8 +38,12 @@ DerivedData/
 # 本地任务运行现场、导出样例与内部交接材料（保留本地，不公开跟踪）
 demo-aspirin/
 /Aetheris-Handoff-*.md
+/Aetheris-Agent-Handoff-*.md
 /Aetheris-基础Agent能力差距调研-*.md
 /Aetheris-Agent任务流程重设计-*.md
+/docs/agent-runtime-delivery-*.md
+/docs/codex-phase0-*.md
+/docs/codex-port-parity.md
 
 # 重复的图标中间资源；保留源图、根 iconset 与构建使用的 AppIcon.icns
 /Resources/AetherisIcon.iconset/

@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import WebKit
 import Darwin
+import Observation
 
 enum MissionWorkspaceTab: String, CaseIterable, Identifiable {
     case summary, files, browser, sideChat, changes, terminal
@@ -114,6 +115,7 @@ struct MissionWorkspacePanel: View {
     var onOpenTerminal: () -> Void
     var contextPacket: AgentContextPacket? = nil
     var onOpenGraph: () -> Void = {}
+    var onDetach: (() -> Void)? = nil
     var onStop: () -> Void = {}
     var onRetry: () -> Void = {}
 
@@ -142,6 +144,14 @@ struct MissionWorkspacePanel: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(CodexTheme.text)
                 Spacer()
+                if let onDetach {
+                    Button(action: onDetach) {
+                        Image(systemName: "uiwindow.split.2x1")
+                    }
+                    .buttonStyle(.plain)
+                    .help("在独立窗口中打开")
+                    .accessibilityLabel("在独立窗口中打开任务工作区")
+                }
                 if let directory {
                     Button {
                         NSWorkspace.shared.activateFileViewerSelecting([directory])
@@ -210,18 +220,22 @@ struct MissionWorkspacePanel: View {
             directory: directory,
             controller: selectedController,
             missionID: mission?.id,
-            onResolveApproval: { request, approved, dangerousConfirmed in
+            onResolveApproval: { request, approved, dangerousConfirmed, rememberScope in
                 if runner?.browserController === selectedController {
                     runner?.resolveBrowserApproval(id: request.id, approved: approved)
+                }
+                var userInfo: [String: Any] = [
+                    "approvalID": request.id,
+                    "approved": approved,
+                    "dangerousConfirmed": dangerousConfirmed
+                ]
+                if request.supportsRemembering {
+                    userInfo["rememberScope"] = rememberScope.rawValue
                 }
                 NotificationCenter.default.post(
                     name: .researchOSResolveBrowserApproval,
                     object: nil,
-                    userInfo: [
-                        "approvalID": request.id,
-                        "approved": approved,
-                        "dangerousConfirmed": dangerousConfirmed
-                    ]
+                    userInfo: userInfo
                 )
             }
         )
@@ -460,11 +474,11 @@ struct MissionWorkspacePanel: View {
     }
 }
 
-private struct MissionBrowserView: View {
+struct MissionBrowserView: View {
     let directory: URL?
     let controller: MissionBrowserController
     let missionID: UUID?
-    var onResolveApproval: ((BrowserApprovalRequest, Bool, Bool) -> Void)? = nil
+    var onResolveApproval: ((BrowserApprovalRequest, Bool, Bool, AgentApprovalRememberScope) -> Void)? = nil
     @State private var addressDraft = ""
     @State private var addressError: String?
     @FocusState private var addressFocused: Bool
@@ -482,8 +496,8 @@ private struct MissionBrowserView: View {
             }
             statusBar
             if let request = controller.pendingApprovals.first {
-                BrowserApprovalBar(controller: controller, request: request) { approved, confirmed in
-                    onResolveApproval?(request, approved, confirmed)
+                BrowserApprovalBar(controller: controller, request: request) { approved, confirmed, scope in
+                    onResolveApproval?(request, approved, confirmed, scope)
                 }
                 Divider().overlay(CodexTheme.border)
             }
@@ -616,8 +630,9 @@ private struct MissionBrowserView: View {
 private struct BrowserApprovalBar: View {
     let controller: MissionBrowserController
     let request: BrowserApprovalRequest
-    var onResolve: ((Bool, Bool) -> Void)? = nil
+    var onResolve: ((Bool, Bool, AgentApprovalRememberScope) -> Void)? = nil
     @State private var dangerousConfirmed = false
+    @State private var rememberScope: AgentApprovalRememberScope = .once
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -641,6 +656,17 @@ private struct BrowserApprovalBar: View {
                     .foregroundStyle(CodexTheme.orange)
                     .disabled(controller.resolvingApprovalIDs.contains(request.id))
             }
+            if request.supportsRemembering && !request.requiresDangerousConfirmation {
+                Picker("记住选择", selection: $rememberScope) {
+                    Text("仅本次").tag(AgentApprovalRememberScope.once)
+                    Text("本任务").tag(AgentApprovalRememberScope.task)
+                    Text("当前网站").tag(AgentApprovalRememberScope.always)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .disabled(controller.resolvingApprovalIDs.contains(request.id))
+            }
             HStack {
                 if controller.resolvingApprovalIDs.contains(request.id) {
                     ProgressView().controlSize(.mini)
@@ -650,7 +676,7 @@ private struct BrowserApprovalBar: View {
                 Button("拒绝") { resolve(false) }
                     .buttonStyle(.bordered).controlSize(.small)
                     .disabled(controller.resolvingApprovalIDs.contains(request.id))
-                Button("允许一次") { resolve(true) }
+                Button(rememberScope == .once || !request.supportsRemembering ? "允许一次" : (rememberScope == .task ? "本任务允许" : "始终允许当前网站")) { resolve(true) }
                     .buttonStyle(.borderedProminent).controlSize(.small)
                     .disabled(controller.resolvingApprovalIDs.contains(request.id) || (request.requiresDangerousConfirmation && !dangerousConfirmed))
             }
@@ -660,8 +686,9 @@ private struct BrowserApprovalBar: View {
     }
 
     private func resolve(_ approved: Bool) {
+        let scope = request.supportsRemembering && !request.requiresDangerousConfirmation ? rememberScope : .once
         if let onResolve {
-            onResolve(approved, dangerousConfirmed)
+            onResolve(approved, dangerousConfirmed, scope)
             return
         }
         NotificationCenter.default.post(
@@ -670,7 +697,8 @@ private struct BrowserApprovalBar: View {
             userInfo: [
                 "approvalID": request.id,
                 "approved": approved,
-                "dangerousConfirmed": dangerousConfirmed
+                "dangerousConfirmed": dangerousConfirmed,
+                "rememberScope": scope.rawValue
             ]
         )
     }
@@ -882,15 +910,9 @@ struct MissionCodeChangesView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 6)
-                    ScrollView([.vertical, .horizontal]) {
-                        Text(selected.diff)
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(CodexTheme.text)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(12)
-                    }
-                    .background(Color.black.opacity(0.05))
+                    UnifiedDiffView(diff: selected.diff)
+                        .frame(maxWidth: .infinity, maxHeight: 320)
+                        .padding(12)
                 }
                 Divider().overlay(CodexTheme.border)
                 Text("代码文件").font(.system(size: 9, weight: .semibold)).foregroundStyle(CodexTheme.tertiary).padding(.horizontal, 12).padding(.top, 8)
@@ -942,5 +964,274 @@ private struct MissionFileList: View {
             let dir = directory.appendingPathComponent(subdirectory, isDirectory: true)
             files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
         }
+    }
+}
+
+/// A narrow, explicit resize region. The divider sits immediately left of the
+/// Mission panel and drags only that panel's width; the conversation keeps
+/// the remaining space and a usable minimum width.
+struct MissionPanelResizeHandle: View {
+    @Binding var width: CGFloat
+    var maxWidth: CGFloat = 640
+    @State private var initialWidth: CGFloat?
+    @State private var hovering = false
+    @State private var dragging = false
+
+    private let minWidth: CGFloat = 300
+
+    var body: some View {
+        // Keep a 12pt hit region even though the visible divider is only 1pt.
+        // A 1pt Rectangle with an expanded contentShape is hard to grab with
+        // a mouse and can miss drags at the panel's leading edge.
+        ZStack {
+            Rectangle()
+                .fill(Color.clear)
+                .frame(width: 12)
+            Rectangle()
+                .fill(dragging || hovering ? CodexTheme.accent.opacity(0.65) : CodexTheme.border)
+                .frame(width: dragging || hovering ? 2 : 1)
+                .allowsHitTesting(false)
+        }
+        .frame(width: 12)
+        .contentShape(Rectangle())
+            .onHover { inside in
+                hovering = inside
+                if inside {
+                    NSCursor.resizeLeftRight.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        if initialWidth == nil { initialWidth = width }
+                        let start = initialWidth ?? width
+                        // The handle is left of the panel: drag left to widen.
+                        width = min(maxWidth, max(minWidth, start - value.translation.width))
+                        dragging = true
+                    }
+                    .onEnded { _ in
+                        initialWidth = nil
+                        dragging = false
+                    }
+            )
+            .help("拖动调整任务面板宽度")
+            .accessibilityLabel("任务面板宽度")
+            .accessibilityValue("\(Int(width)) 点")
+            .accessibilityHint("向左拖宽，向右拖窄；也可使用增减操作每次调整 24 点")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment:
+                    width = min(maxWidth, width + 24)
+                case .decrement:
+                    width = max(minWidth, width - 24)
+                @unknown default:
+                    break
+                }
+            }
+    }
+}
+
+@MainActor
+final class MissionWorkspaceWindowController: NSWindowController, NSWindowDelegate {
+    private let onClose: () -> Void
+    private let rootView: AnyView
+
+    init(
+        missionID: UUID,
+        missionStore: MissionStore,
+        runtime: AgentRuntime,
+        runner: MissionRunner?,
+        workspaceStore: WorkspaceStore,
+        agentStore: AgentStore,
+        workflowStore: WorkflowStore,
+        workspaceManager: WorkspaceManager,
+        appearance: AppearanceMode,
+        initialTab: MissionWorkspaceTab,
+        onClose: @escaping () -> Void,
+        onOpenGraph: @escaping () -> Void,
+        onRetry: @escaping () -> Void
+    ) {
+        self.onClose = onClose
+        let tab = State(initialValue: initialTab)
+        let prompt = State(initialValue: "")
+        let modelSettings = State(initialValue: false)
+        let stopConfirmation = State<InterruptImpact?>(initialValue: nil)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 430, height: 820),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "任务工作区"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = false
+        // A secondary window should show only the standard traffic lights in
+        // its title bar, not a document/app proxy icon or a second close box.
+        window.representedURL = nil
+        window.representedFilename = ""
+        window.standardWindowButton(.documentIconButton)?.isHidden = true
+        window.standardWindowButton(.closeButton)?.isHidden = false
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = false
+        window.standardWindowButton(.zoomButton)?.isHidden = false
+        window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 340, height: 520)
+        window.setContentSize(NSSize(width: 430, height: 820))
+        window.center()
+
+        // The detached window owns its draft/tab state, but shares the stores,
+        // runtime and runner with the main window.
+        let content = DetachedMissionWorkspace(
+            missionID: missionID,
+            runner: runner,
+            tab: tab.projectedValue,
+            sidePrompt: prompt.projectedValue,
+            showingModelSettings: modelSettings.projectedValue,
+            stopConfirmation: stopConfirmation.projectedValue,
+            onOpenGraph: onOpenGraph,
+            onRetry: onRetry
+        )
+        .environment(missionStore)
+        .environment(runtime)
+        .environment(workspaceStore)
+        .environment(agentStore)
+        .environment(workflowStore)
+        .environment(workspaceManager)
+        .preferredColorScheme(appearance.colorScheme)
+        rootView = AnyView(content)
+        window.contentView = NSHostingView(rootView: rootView)
+        super.init(window: window)
+        window.delegate = self
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    func windowWillClose(_ notification: Notification) {
+        onClose()
+    }
+}
+
+private struct DetachedMissionWorkspace: View {
+    let missionID: UUID
+    let runner: MissionRunner?
+    @Environment(MissionStore.self) private var missionStore
+    @Environment(AgentRuntime.self) private var runtime
+    @Environment(WorkspaceStore.self) private var workspaceStore
+    @Environment(AgentStore.self) private var agentStore
+    @Environment(WorkflowStore.self) private var workflowStore
+
+    @Binding var tab: MissionWorkspaceTab
+    @Binding var sidePrompt: String
+    @Binding var showingModelSettings: Bool
+    @Binding var stopConfirmation: InterruptImpact?
+    let onOpenGraph: () -> Void
+    let onRetry: () -> Void
+
+    private var mission: ResearchMission? { missionStore.mission(id: missionID) }
+    private var directory: URL? {
+        guard let mission else { return nil }
+        return try? missionStore.directory(for: mission)
+    }
+
+    var body: some View {
+        Group {
+            if let mission {
+                VStack(spacing: 0) {
+                    MissionWorkspacePanel(
+                        mission: mission,
+                        directory: directory,
+                        runtime: runtime,
+                        runner: runner,
+                        store: missionStore,
+                        tab: $tab,
+                        sidePrompt: $sidePrompt,
+                        showingModelSettings: $showingModelSettings,
+                        onSendSideChat: { sendSideChat(mission) },
+                        onOpenTerminal: {
+                            guard let directory else { return }
+                            let process = Process()
+                            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                            process.arguments = ["-a", "Terminal", directory.path]
+                            try? process.run()
+                        },
+                        contextPacket: runner?.latestNodeContextPacket,
+                        onOpenGraph: onOpenGraph,
+                        onDetach: nil,
+                        onStop: { requestStop(mission) },
+                        onRetry: onRetry
+                    )
+                }
+            } else {
+                Text("此任务已不存在")
+                    .font(.system(size: 12))
+                    .foregroundStyle(CodexTheme.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(CodexTheme.background)
+            }
+        }
+        .sheet(isPresented: $showingModelSettings) {
+            AetherisSettingsView(section: .models)
+        }
+        .sheet(item: $stopConfirmation) { impact in
+            InterruptSheet(
+                title: "停止当前研究任务？",
+                impact: impact,
+                onCancel: { stopConfirmation = nil },
+                onStop: {
+                    stopConfirmation = nil
+                    runner?.stop()
+                }
+            )
+        }
+    }
+
+    private func requestStop(_ mission: ResearchMission) {
+        stopConfirmation = InterruptImpact.from(
+            mission: mission,
+            canResume: false,
+            resumeDetail: "当前 Mission 以节点执行为主；停止后保留产物，可从画布重试失败节点。"
+        )
+    }
+
+    private func sendSideChat(_ mission: ResearchMission) {
+        let text = sidePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        var updated = mission
+        if let id = updated.sideConversationID,
+           agentStore.snapshot.conversations.contains(where: { $0.id == id }),
+           runtime.state(for: id)?.isRunning == true { return }
+
+        let conversation: AgentConversation
+        if let id = updated.sideConversationID,
+           let existing = agentStore.snapshot.conversations.first(where: { $0.id == id }) {
+            conversation = existing
+        } else {
+            guard let created = agentStore.createConversation(
+                projectID: updated.projectID,
+                title: "侧边追问 · \(updated.question.prefix(24))"
+            ) else { return }
+            conversation = created
+            updated.sideConversationID = created.id
+            missionStore.upsert(updated)
+        }
+        guard let profile = agentStore.selectedProfile else { return }
+        let artifacts = updated.artifacts.suffix(20).map(\.relativePath).joined(separator: ", ")
+        let tasks = updated.tasks.map { "\($0.title)(\($0.status.displayName))" }.joined(separator: "；")
+        let prompt = """
+        【当前研究任务摘要】
+        问题：\(updated.question)
+        状态：\(updated.status.displayName)
+        任务：\(tasks)
+        已有产物：\(artifacts.isEmpty ? "暂无" : artifacts)
+
+        【我的追问】
+        \(text)
+        """
+        let context = AgentContext(projectID: updated.projectID, paperIDs: updated.paperIDs, datasetIDs: updated.datasetIDs)
+        runtime.send(prompt: prompt, conversation: conversation, context: context, profile: profile)
+        sidePrompt = ""
     }
 }

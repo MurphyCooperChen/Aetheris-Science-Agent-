@@ -43,6 +43,8 @@ final class AgentPlanTests: XCTestCase {
         ))
         var running = first
         AgentPlanEngine.mark(stepID: first.steps[0].id, status: .running, output: "读取中", plan: &running)
+        let mappedNodeID = UUID()
+        running.steps[0].canvasNodeID = mappedNodeID
         var incoming = try XCTUnwrap(AgentPlanEngine.parse(
             #"{"goal":"g","steps":[{"id":"s1","title":"新标题"},{"id":"s2","title":"下一步"}]}"#, goal: "g"
         ))
@@ -52,6 +54,7 @@ final class AgentPlanTests: XCTestCase {
         XCTAssertEqual(merged.steps[0].id, first.steps[0].id)
         XCTAssertEqual(merged.steps[0].status, .running)
         XCTAssertEqual(merged.steps[0].outputSummary, "读取中")
+        XCTAssertEqual(merged.steps[0].canvasNodeID, mappedNodeID)
         XCTAssertNotEqual(merged.steps[1].id, first.steps[0].id)
     }
 
@@ -73,6 +76,8 @@ final class AgentPlanTests: XCTestCase {
         var plan = AgentPlan(goal: "g", steps: [AgentPlanStep(title: "保留")])
         let id = plan.steps[0].id
         AgentPlanEngine.mark(stepID: id, status: .completed, output: "done", plan: &plan)
+        let mappedNodeID = UUID()
+        plan.steps[0].canvasNodeID = mappedNodeID
         var edited = plan
         edited.steps[0].title = "人工修改"
         edited.steps.append(AgentPlanStep(title: "新增"))
@@ -81,6 +86,7 @@ final class AgentPlanTests: XCTestCase {
         XCTAssertEqual(plan.steps[0].id, id)
         XCTAssertEqual(plan.steps[0].status, .completed)
         XCTAssertEqual(plan.steps[0].outputSummary, "done")
+        XCTAssertEqual(plan.steps[0].canvasNodeID, mappedNodeID)
         XCTAssertEqual(plan.steps[0].title, "人工修改")
     }
 

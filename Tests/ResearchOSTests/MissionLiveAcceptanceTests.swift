@@ -19,6 +19,56 @@ final class MissionLiveAspirinTests: XCTestCase {
             onText: { _ in }
         )
         XCTAssertFalse(turn.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "云端中继应返回文本")
+
+        // Mission 规划/节点与画布 AI 拆步走 ModelRouter，单独验证其凭证策略。
+        let router = ModelRouter(
+            profiles: [profile],
+            preferredProfileID: profile.id,
+            routingPolicy: .selectedProvider
+        )
+        let routed = try await router.client(for: MissionTask(
+            title: "云端连通性", kind: .plan, instruction: "只回复：正常"
+        ))
+        let routedTurn = try await routed.client.streamTurn(
+            systemPrompt: "只按用户要求简短回答。",
+            messages: [ModelWireMessage(role: "user", content: "只回复两个字：正常")],
+            tools: [],
+            onText: { _ in }
+        )
+        XCTAssertFalse(routedTurn.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        print("LIVE_MISSION_ROUTER_OK model=\(routed.profile.modelID) text_length=\(routedTurn.text.count)")
+
+        // 再走一次真实 AgentRuntime.send：覆盖运行前的凭证校验与请求组装，
+        // 防止出现“底层 client 可用，但 App 在本地提前报缺少 API Key”。
+        let runtimeRoot = URL(fileURLWithPath: "/tmp/aetheris-runtime-ping", isDirectory: true)
+        try? FileManager.default.createDirectory(at: runtimeRoot, withIntermediateDirectories: true)
+        let workspace = WorkspaceStore(storageDirectory: runtimeRoot)
+        let runtimeAgents = AgentStore(storageDirectory: runtimeRoot)
+        let runtimeProfile = runtimeAgents.ensureCloudTrialProfile()
+        let runtime = AgentRuntime(store: workspace, agentStore: runtimeAgents)
+        let conversation = try XCTUnwrap(runtimeAgents.createConversation(
+            projectID: workspace.projects.first?.id,
+            title: "云端连通性验收"
+        ))
+        runtime.send(
+            prompt: "只回复四个字：云端正常",
+            conversation: conversation,
+            context: AgentContext(projectID: workspace.projects.first?.id),
+            profile: runtimeProfile
+        )
+        var finalText: String?
+        for _ in 0..<180 {
+            try await Task.sleep(nanoseconds: 500_000_000)
+            guard !runtime.isRunning,
+                  let current = runtimeAgents.snapshot.conversations.first(where: { $0.id == conversation.id }),
+                  let assistant = current.messages.last(where: { $0.role == .assistant }),
+                  !assistant.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { continue }
+            finalText = assistant.content
+            break
+        }
+        XCTAssertNotNil(finalText, "AgentRuntime 应通过云端中继完成回复；若失败请查看 run-history.json")
+        print("LIVE_RUNTIME_PING_OK provider=\(runtimeProfile.provider) model=\(runtimeProfile.modelID) text_length=\(finalText?.count ?? 0)")
         print("LIVE_CLOUD_PING_OK provider=\(profile.provider) model=\(profile.modelID) text_length=\(turn.text.count)")
     }
 

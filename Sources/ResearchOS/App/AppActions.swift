@@ -7,7 +7,7 @@ enum AppActions {
     static func showAbout() {
         NSApp.activate(ignoringOtherApps: true)
         NSApp.orderFrontStandardAboutPanel(options: [
-            .applicationName: "LabCrew",
+            .applicationName: "Aetheris",
             .applicationVersion: "0.3.0",
             .credits: NSAttributedString(
                 string: "一个遵循 macOS 操作习惯的本地科研工作空间。",

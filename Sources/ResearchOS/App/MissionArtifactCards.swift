@@ -4,6 +4,7 @@ import AppKit
 extension Notification.Name {
     static let researchOSPreviewMissionArtifact = Notification.Name("ResearchOSPreviewMissionArtifact")
     static let researchOSShowMissionArtifacts = Notification.Name("ResearchOSShowMissionArtifacts")
+    static let researchOSShowMissionSummary = Notification.Name("ResearchOSShowMissionSummary")
 }
 
 struct MissionArtifactPreviewRequest: Identifiable, Equatable {
@@ -63,7 +64,12 @@ struct MissionArtifactTurnSection: View {
     /// Workspace root for ordinary Agent tool artifacts (`Artifacts/...`).
     var workspaceRoot: URL?
     var title = "本轮产物"
+    var missionStatus: MissionStatus?
     var onPreview: ((MissionArtifact, URL) -> Void)?
+    var onRetry: (() -> Void)?
+    var onContinue: (() -> Void)?
+    var onShowVersions: ((MissionArtifact) -> Void)?
+    var missionForVersions: ResearchMission?
 
     @State private var showAll = false
     @State private var showAudit = false
@@ -88,9 +94,58 @@ struct MissionArtifactTurnSection: View {
         Array((primary + other).prefix(4))
     }
 
+    private var terminalState: (title: String, detail: String, symbol: String, color: Color)? {
+        guard let missionStatus else { return nil }
+        switch missionStatus {
+        case .failed:
+            return ("任务未完成", "已保留下列文件；失败节点可在任务面板重试，不会把部分产物标记为全部完成。", "exclamationmark.triangle", CodexTheme.orange)
+        case .cancelled:
+            return ("任务已停止", "已保留停止前写入的文件；可继续追问，或在画布中重试失败节点。", "stop.circle", CodexTheme.secondary)
+        case .succeeded where artifacts.isEmpty:
+            return ("本轮没有登记产物", "执行已结束，但没有可交付文件。请查看执行记录，或继续追问要求生成具体文件。", "tray", CodexTheme.tertiary)
+        case .running, .planning, .waiting:
+            return ("仍在执行或等待决策", "当前文件是已写入的部分结果，不代表最终交付。", "hourglass", CodexTheme.secondary)
+        default:
+            return nil
+        }
+    }
+
     var body: some View {
-        if !artifacts.isEmpty {
+        if !artifacts.isEmpty || terminalState != nil {
             VStack(alignment: .leading, spacing: 7) {
+                if let terminalState {
+                    HStack(alignment: .top, spacing: 7) {
+                        Image(systemName: terminalState.symbol)
+                            .font(.system(size: 10))
+                            .foregroundStyle(terminalState.color)
+                            .padding(.top, 1)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(terminalState.title)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(CodexTheme.secondary)
+                            Text(terminalState.detail)
+                                .font(.system(size: 8.5))
+                                .foregroundStyle(CodexTheme.tertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 10) {
+                                if let onRetry {
+                                    Button("重试失败节点", action: onRetry)
+                                }
+                                if let onContinue {
+                                    Button("查看执行记录", action: onContinue)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 9))
+                            .foregroundStyle(CodexTheme.accent)
+                            .padding(.top, 2)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(8)
+                    .background(CodexTheme.subtleFill.opacity(0.55), in: RoundedRectangle(cornerRadius: 6))
+                }
+                if !artifacts.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "shippingbox")
                         .font(.system(size: 10))
@@ -167,8 +222,9 @@ struct MissionArtifactTurnSection: View {
                         }
                     }
                 }
+                }
                 if let copiedPath {
-                    Text("已复制 \(copiedPath)")
+                    Text(copiedPath)
                         .font(.system(size: 8))
                         .foregroundStyle(CodexTheme.green)
                         .lineLimit(1)
@@ -225,7 +281,43 @@ struct MissionArtifactTurnSection: View {
                     .font(.system(size: 8))
                     .foregroundStyle(CodexTheme.tertiary)
             }
+            if url != nil, !exists {
+                Button {
+                    locate(artifact)
+                } label: {
+                    Image(systemName: "magnifyingglass.circle")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .help("在任务目录中定位缺失文件")
+                .buttonStyle(.plain)
+                .font(.system(size: 9.5))
+            }
+            if let mission = missionForVersions,
+               MissionArtifactLibrary.versions(of: artifact, in: mission).count > 1 {
+                Button {
+                    onShowVersions?(artifact)
+                } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .help("查看版本与恢复")
+                .buttonStyle(.plain)
+                .font(.system(size: 9.5))
+            }
             if let url, exists {
+                Button {
+                    export(url)
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .help("导出副本")
+                .buttonStyle(.plain)
+                .font(.system(size: 9.5))
+                .accessibilityLabel("导出 \(artifact.name)")
                 Button {
                     let root = artifact.relativePath.hasPrefix("Artifacts/") ? workspaceRoot : directory
                     if let root {
@@ -256,9 +348,9 @@ struct MissionArtifactTurnSection: View {
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(url.path, forType: .string)
-                    copiedPath = artifact.name
+                    copiedPath = "已复制 \(artifact.name) 的路径"
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                        if copiedPath == artifact.name { copiedPath = nil }
+                        if copiedPath == "已复制 \(artifact.name) 的路径" { copiedPath = nil }
                     }
                 } label: {
                     Image(systemName: "link")
@@ -289,12 +381,43 @@ struct MissionArtifactTurnSection: View {
         .contextMenu {
             if let url, exists {
                 Button("打开") { NSWorkspace.shared.open(url) }
+                Button("导出副本…") { export(url) }
                 Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                 Button("复制路径") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(url.path, forType: .string)
                 }
+            } else {
+                Button("在任务文件中定位") { locate(artifact) }
             }
         }
+    }
+
+    private func export(_ url: URL) {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = url.lastPathComponent
+        panel.prompt = "导出副本"
+        panel.message = "将产物复制到你选择的位置；任务目录中的原文件不会移动。"
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        do {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: destination.path) {
+                try fm.removeItem(at: destination)
+            }
+            try fm.copyItem(at: url, to: destination)
+            copiedPath = "已导出到 \(destination.lastPathComponent)"
+        } catch {
+            copiedPath = "导出失败：\(error.localizedDescription)"
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { copiedPath = nil }
+    }
+
+    private func locate(_ artifact: MissionArtifact) {
+        NotificationCenter.default.post(name: .researchOSShowMissionArtifacts, object: nil)
+        let directory = artifact.relativePath.hasPrefix("Artifacts/") ? workspaceRoot : directory
+        guard let directory else { return }
+        let candidate = directory.appendingPathComponent(artifact.relativePath)
+        NSWorkspace.shared.activateFileViewerSelecting([candidate])
     }
 }

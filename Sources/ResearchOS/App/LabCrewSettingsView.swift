@@ -11,6 +11,7 @@ struct AetherisSettingsView: View {
     @State private var selectedProjectID: UUID?
     @State private var updateManager: AppUpdateManager
     @State private var cloudAccount: CloudSessionCoordinator
+    private let runtime: AgentRuntime?
 
     @State private var searchText = ""
     @State private var focusFeatureID: String?
@@ -53,12 +54,14 @@ struct AetherisSettingsView: View {
         section: AetherisSettingsSection = .general,
         selectedProjectID: UUID? = nil,
         updateManager: AppUpdateManager? = nil,
-        cloudAccount: CloudSessionCoordinator? = nil
+        cloudAccount: CloudSessionCoordinator? = nil,
+        runtime: AgentRuntime? = nil
     ) {
         _section = State(initialValue: section)
         _selectedProjectID = State(initialValue: selectedProjectID)
         _updateManager = State(initialValue: updateManager ?? AppUpdateManager())
         _cloudAccount = State(initialValue: cloudAccount ?? CloudSessionCoordinator.shared)
+        self.runtime = runtime
     }
 
     var body: some View {
@@ -110,6 +113,11 @@ struct AetherisSettingsView: View {
                 section = requested
                 focusFeatureID = nil
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .researchOSShowAccount)) { _ in
+            section = .account
+            focusFeatureID = nil
+            if cloudAccount.user == nil { showingAccountLogin = true }
         }
         .onReceive(NotificationCenter.default.publisher(for: .labCrewCloseSettings)) { _ in finishAndDismiss() }
         .confirmationDialog(
@@ -459,7 +467,7 @@ struct AetherisSettingsView: View {
         case .workspace:
             SettingsWorkspacePage(onSwitch: requestWorkspaceSwitch)
         case .execution:
-            SettingsExecutionPage()
+            SettingsExecutionPage(runtime: runtime, cloudAccount: cloudAccount)
         case .runtime:
             SettingsRuntimePage(
                 runtime: pythonRuntime,
@@ -776,7 +784,7 @@ struct AetherisSettingsView: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("可选云端账户")
                 .font(.system(size: 18, weight: .semibold))
-            Text("不登录也可使用本地工作区。小范围内测采用邀请制；云端模型免费但必须登录，购买、充值和套餐入口尚未开放。")
+            Text("不登录也可使用本地工作区。小范围内测采用邀请制；云端模型免费但必须登录，购买、充值和套餐入口当前不可用。")
                 .font(.system(size: 11)).foregroundStyle(CodexTheme.secondary)
             Picker("", selection: $accountMode) {
                 ForEach(AccountAuthMode.allCases) { Text($0.rawValue).tag($0) }

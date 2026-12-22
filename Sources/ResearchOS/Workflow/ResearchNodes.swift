@@ -237,8 +237,12 @@ private struct ResearchNodeExecutor: WorkflowNodeExecutor {
     // MARK: - Agent analysis
 
     private func executeAgentAnalysis(node: WorkflowNode, context: WorkflowExecutionContext) async throws -> [String: WorkflowValue] {
-        let client = try makeModelClient(node: node, context: context)
+        let client = try await makeModelClient(node: node, context: context)
         let instruction = resolvedInstruction(node: node, context: context)
+        let explicitParameterInstruction = node.parameters["instruction"]?.stringValue ?? ""
+        let hasConnectedInstruction = context.workflow.edges.contains {
+            $0.targetNodeID == node.id && $0.targetPortID == "instruction"
+        }
         let inputs = ResearchNodeInputs.all(context.inputs)
         let citations = ResearchNodeEvidence.allCitations(inputs)
         let rules = """
@@ -250,6 +254,12 @@ private struct ResearchNodeExecutor: WorkflowNodeExecutor {
         如果任务是研究报告或综述，按问题性质组织为：摘要、研究问题、方法/材料、结果或证据综合、讨论与局限、结论、参考文献；没有真实数据的章节明确写“不适用/未获得”，不得编造。
         事实性结论必须能回到上游证据与引文；区分支持、反对、单一来源和仍待核验的主张，并保留证据缺口。
         """
+        let constraintRules = context.executionConstraints
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .enumerated()
+            .map { index, text in "约束 \(index + 1)：\(text)" }
+            .joined(separator: "\n")
+        let combinedRules = constraintRules.isEmpty ? rules : rules + "\n\n## 画布执行约束（用户启用）\n" + constraintRules
         let packet = WorkflowNodeContextBuilder.make(
             node: node,
             workflow: context.workflow,
@@ -259,9 +269,21 @@ private struct ResearchNodeExecutor: WorkflowNodeExecutor {
             attemptID: context.attemptID,
             modelID: context.modelProfile?.modelID,
             project: context.project,
-            rules: rules
+            rules: combinedRules
         )
         context.recordNodeContext(node.id, packet)
+        let hasInjectedEvidence = packet.blocks.contains { block in
+            block.kind == "upstream"
+                && block.access == .injected
+                && !block.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let hasExplicitInstruction = !explicitParameterInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (hasConnectedInstruction && ResearchNodeInputs.value(for: "instruction", node: node, context: context)
+                .flatMap { ResearchNodeEvidence.plainText($0.payload) }?
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        guard hasExplicitInstruction || hasInjectedEvidence else {
+            throw WorkflowExecutionError.missingInput("任务说明或上游资料")
+        }
         let browserEnabled = context.missionBrowserController != nil
             && Self.shouldUseMissionBrowser(node: node, instruction: instruction)
         if browserEnabled {
@@ -290,6 +312,9 @@ private struct ResearchNodeExecutor: WorkflowNodeExecutor {
             context.log(node.id, "模型返回 \(turn.text.count) 个字符；未执行模型工具调用")
         }
 
+        guard !report.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw WorkflowExecutionError.invalidParameter("模型未返回有效分析内容；本节点未生成报告，请重试或检查模型响应")
+        }
         return [
             "report": WorkflowValue(payload: .markdown(report)),
             "citations": WorkflowValue(payload: .citations(citations))
@@ -418,9 +443,9 @@ private struct ResearchNodeExecutor: WorkflowNodeExecutor {
         return finalText
     }
 
-    private func makeModelClient(node: WorkflowNode, context: WorkflowExecutionContext) throws -> any AgentModelClient {
+    private func makeModelClient(node: WorkflowNode, context: WorkflowExecutionContext) async throws -> any AgentModelClient {
         if let provider = context.missionClientProvider {
-            return try provider(node)
+            return try await provider(node)
         }
         if let client = context.modelClient {
             return client
@@ -437,7 +462,8 @@ private struct ResearchNodeExecutor: WorkflowNodeExecutor {
         }
         let apiKey: String
         if profile.provider == .aetherisCloud {
-            apiKey = ""
+            // 普通画布节点同样优先账户令牌，未登录时使用匿名试用。
+            apiKey = (try? await CloudSessionCoordinator.shared.validAccessToken()) ?? ""
         } else {
             apiKey = try KeychainStore.shared.read(for: profile.id) ?? ""
         }
@@ -451,16 +477,24 @@ private struct ResearchNodeExecutor: WorkflowNodeExecutor {
         let instructionEdges = context.workflow.edges.filter {
             $0.targetNodeID == node.id && $0.targetPortID == "instruction"
         }
+        let resolved: String
         if !instructionEdges.isEmpty,
            let connected = ResearchNodeInputs.value(for: "instruction", node: node, context: context),
            let text = ResearchNodeEvidence.plainText(connected.payload),
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return text
+            resolved = text
+        } else {
+            let parameter = node.parameters["instruction"]?.stringValue ?? ""
+            resolved = parameter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "比较方法、数据与局限；保留真实页码引用。"
+                : parameter
         }
-        let parameter = node.parameters["instruction"]?.stringValue ?? ""
-        return parameter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "比较方法、数据与局限；保留真实页码引用。"
-            : parameter
+        let constraints = context.executionConstraints
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !constraints.isEmpty else { return resolved }
+        return resolved + "\n\n必须遵守以下画布执行约束：\n" + constraints.enumerated().map { index, text in
+            "\(index + 1). \(text)"
+        }.joined(separator: "\n")
     }
 
     // MARK: - Outputs and approval
@@ -730,7 +764,7 @@ private struct ResearchNodeExecutor: WorkflowNodeExecutor {
         var queries = [rawQuery]
         if let provider = context.missionClientProvider {
             let planningNode = node
-            if let client = try? provider(planningNode) {
+            if let client = try? await provider(planningNode) {
                 let system = """
                 你是文献检索式规划器。把研究任务拆成 2–4 条适合 Crossref 的精准检索式。
                 只输出 JSON：{"queries":["..."]}。每条 2–8 个关键词，可使用英文同义词、化合物名、方法名；

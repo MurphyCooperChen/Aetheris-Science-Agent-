@@ -25,6 +25,11 @@ enum WorkflowCheckpointMaterialKind: String, Codable, CaseIterable, Identifiable
         case .other: "paperclip"
         }
     }
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: value) ?? .other
+    }
 }
 
 struct WorkflowCheckpointMaterial: Identifiable, Codable, Equatable {
@@ -81,6 +86,17 @@ struct WorkflowCheckpointDecision: Codable, Equatable {
         self.submittedAt = submittedAt
         self.stopped = stopped
     }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        runID = try container.decode(UUID.self, forKey: .runID)
+        nodeID = try container.decode(UUID.self, forKey: .nodeID)
+        attemptID = try container.decodeIfPresent(UUID.self, forKey: .attemptID) ?? UUID()
+        instruction = try container.decodeIfPresent(String.self, forKey: .instruction) ?? ""
+        materials = try container.decodeIfPresent([WorkflowCheckpointMaterial].self, forKey: .materials) ?? []
+        submittedAt = try container.decodeIfPresent(Date.self, forKey: .submittedAt) ?? Date(timeIntervalSince1970: 0)
+        stopped = try container.decodeIfPresent(Bool.self, forKey: .stopped) ?? false
+    }
 }
 
 struct WorkflowCheckpointRequest: Identifiable, Equatable {
@@ -136,6 +152,15 @@ struct WorkflowCheckpointRecord: Codable, Equatable {
         self.allowedMaterialKinds = allowedMaterialKinds
         self.decision = decision
         self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        prompt = try container.decodeIfPresent(String.self, forKey: .prompt) ?? ""
+        upstreamSummary = try container.decodeIfPresent(String.self, forKey: .upstreamSummary) ?? ""
+        allowedMaterialKinds = try container.decodeIfPresent([WorkflowCheckpointMaterialKind].self, forKey: .allowedMaterialKinds) ?? WorkflowCheckpointMaterialKind.allCases
+        decision = try container.decodeIfPresent(WorkflowCheckpointDecision.self, forKey: .decision)
+        updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date(timeIntervalSince1970: 0)
     }
 }
 

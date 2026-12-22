@@ -199,13 +199,35 @@ enum ResearchMissionTrigger {
 
         if strongSignal && length >= 18 { return true }
         if requestsDeliverable && length >= 24 && (signalCount > 0 || hasResources) { return true }
+        // Direct agent operations are ordinary turns even when they are long
+        // or contain sequencing words. Otherwise a two-command shell request
+        // can be intercepted by the graph-planning Mission confirmation.
+        if isDirectAgentOperation(lower) { return false }
+
         if length >= 56 && signalCount >= 1 { return true }
-        if length >= 110 && (structureCount >= 1 || hasResources) { return true }
+        // Length plus "首先/然后/最后" is not evidence of a research workflow;
+        // it also matches ordinary implementation and shell instructions.
+        if length >= 110 && hasResources && structureCount >= 1 { return true }
         // A follow-up in an already ordinary conversation should not suddenly
         // turn into a graph just because it is long; only explicit research
         // intent starts a mission after the first turn.
         if messageCount > 0 && !strongSignal && !requestsDeliverable { return false }
         return false
+    }
+
+    /// Explicit tool/file/implementation requests should stay in the direct
+    /// chat loop. Research-signal words in the same sentence do not turn an
+    /// operation such as "read the paper and run the code" into a literature
+    /// review Mission unless the user explicitly asks for /research.
+    private static func isDirectAgentOperation(_ lower: String) -> Bool {
+        let patterns = [
+            "shell", "bash", "zsh", "exec_command", "命令行", "终端命令",
+            "运行命令", "执行命令", "执行两条命令", "执行这个命令",
+            "调用工具", "工具调用", "读取文件", "读写文件", "修改文件",
+            "写入文件", "新建文件", "删除文件", "运行脚本", "执行脚本",
+            "运行代码", "执行代码", "改代码", "修改代码", "修复 bug", "修复bug"
+        ]
+        return patterns.contains { lower.contains($0) }
     }
 }
 
@@ -250,6 +272,11 @@ struct MissionUsage: Codable, Equatable {
     var outputCharacters: Int = 0
     var estimatedCost: Double = 0
     var unknownCostCalls: Int = 0
+
+    /// Mission 目前只持久化字符量；这里仅用于界面量级展示，不作为账单。
+    var estimatedInputTokens: Int { (max(0, inputCharacters) + 2) / 3 }
+    var estimatedOutputTokens: Int { (max(0, outputCharacters) + 2) / 3 }
+    var estimatedTotalTokens: Int { estimatedInputTokens + estimatedOutputTokens }
 }
 
 struct MissionTask: Identifiable, Codable, Equatable {
@@ -375,6 +402,8 @@ struct MissionArtifact: Identifiable, Codable, Equatable {
     var relativePath: String
     var kind: String
     var taskID: UUID?
+    /// Execution attempt that produced or reconciled this artifact.
+    var missionRunID: UUID?
     var size: Int?
     var sha256: String?
     var createdAt = Date()
@@ -387,6 +416,10 @@ struct MissionArtifact: Identifiable, Codable, Equatable {
     var sourceMessageID: UUID?
     var isPrimary: Bool = false
     var category: MissionArtifactCategory = .other
+    /// Logical path shared by restored versions of the same deliverable.
+    var logicalPath: String?
+    /// Version record that was copied when this artifact was created by rollback.
+    var restoredFromVersionID: UUID?
 
     init(
         id: UUID = UUID(),
@@ -394,6 +427,7 @@ struct MissionArtifact: Identifiable, Codable, Equatable {
         relativePath: String,
         kind: String,
         taskID: UUID? = nil,
+        missionRunID: UUID? = nil,
         size: Int? = nil,
         sha256: String? = nil,
         createdAt: Date = Date(),
@@ -401,13 +435,16 @@ struct MissionArtifact: Identifiable, Codable, Equatable {
         sourceTurnID: UUID? = nil,
         sourceMessageID: UUID? = nil,
         isPrimary: Bool = false,
-        category: MissionArtifactCategory = .other
+        category: MissionArtifactCategory = .other,
+        logicalPath: String? = nil,
+        restoredFromVersionID: UUID? = nil
     ) {
         self.id = id
         self.name = name
         self.relativePath = relativePath
         self.kind = kind
         self.taskID = taskID
+        self.missionRunID = missionRunID
         self.size = size
         self.sha256 = sha256
         self.createdAt = createdAt
@@ -416,6 +453,8 @@ struct MissionArtifact: Identifiable, Codable, Equatable {
         self.sourceMessageID = sourceMessageID
         self.isPrimary = isPrimary
         self.category = category
+        self.logicalPath = logicalPath ?? relativePath
+        self.restoredFromVersionID = restoredFromVersionID
     }
 
     init(from decoder: Decoder) throws {
@@ -425,6 +464,7 @@ struct MissionArtifact: Identifiable, Codable, Equatable {
         relativePath = try c.decode(String.self, forKey: .relativePath)
         kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
         taskID = try c.decodeIfPresent(UUID.self, forKey: .taskID)
+        missionRunID = try c.decodeIfPresent(UUID.self, forKey: .missionRunID)
         size = try c.decodeIfPresent(Int.self, forKey: .size)
         sha256 = try c.decodeIfPresent(String.self, forKey: .sha256)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
@@ -434,6 +474,95 @@ struct MissionArtifact: Identifiable, Codable, Equatable {
         isPrimary = try c.decodeIfPresent(Bool.self, forKey: .isPrimary) ?? false
         category = try c.decodeIfPresent(MissionArtifactCategory.self, forKey: .category)
             ?? MissionArtifactLibrary.category(relativePath: relativePath, kind: kind)
+        logicalPath = try c.decodeIfPresent(String.self, forKey: .logicalPath) ?? relativePath
+        restoredFromVersionID = try c.decodeIfPresent(UUID.self, forKey: .restoredFromVersionID)
+    }
+}
+
+struct MissionFeedback: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var missionRunID: UUID?
+    var artifactID: UUID?
+    /// "up", "down" or a free-form follow-up action recorded by the user.
+    var rating: String = ""
+    var reason: String = ""
+    var createdAt = Date()
+
+    init(
+        id: UUID = UUID(),
+        missionRunID: UUID? = nil,
+        artifactID: UUID? = nil,
+        rating: String,
+        reason: String = "",
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.missionRunID = missionRunID
+        self.artifactID = artifactID
+        self.rating = rating
+        self.reason = reason
+        self.createdAt = createdAt
+    }
+}
+
+struct MissionFeedbackSummary: Equatable {
+    var up = 0
+    var down = 0
+    var reasons = 0
+
+    var total: Int { up + down }
+}
+
+enum MissionFeedbackLibrary {
+    /// One mission-level feedback record per run and artifact. Passing an
+    /// artifactID updates that artifact; nil updates the overall run card.
+    @discardableResult
+    static func upsert(
+        rating: String,
+        reason: String,
+        runID: UUID?,
+        artifactID: UUID? = nil,
+        into mission: inout ResearchMission,
+        now: Date = Date()
+    ) -> MissionFeedback {
+        if let index = mission.feedback.firstIndex(where: {
+            $0.missionRunID == runID && $0.artifactID == artifactID
+        }) {
+            mission.feedback[index].rating = rating
+            mission.feedback[index].reason = reason
+            mission.feedback[index].createdAt = now
+            return mission.feedback[index]
+        }
+        let feedback = MissionFeedback(
+            missionRunID: runID,
+            artifactID: artifactID,
+            rating: rating,
+            reason: reason,
+            createdAt: now
+        )
+        mission.feedback.append(feedback)
+        return feedback
+    }
+
+    static func summary(
+        _ feedback: [MissionFeedback],
+        runID: UUID? = nil,
+        artifactID: UUID? = nil
+    ) -> MissionFeedbackSummary {
+        var result = MissionFeedbackSummary()
+        for item in feedback {
+            if let runID, item.missionRunID != runID { continue }
+            if let artifactID, item.artifactID != artifactID { continue }
+            switch item.rating {
+            case "up": result.up += 1
+            case "down": result.down += 1
+            default: break
+            }
+            if !item.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                result.reasons += 1
+            }
+        }
+        return result
     }
 }
 
@@ -447,6 +576,9 @@ struct ResearchMission: Identifiable, Codable, Equatable {
     var tasks: [MissionTask] = []
     var events: [MissionEvent] = []
     var artifacts: [MissionArtifact] = []
+    var feedback: [MissionFeedback] = []
+    var lastRunID: UUID?
+    var lastResultMessageID: UUID?
     var skillUsage: [MissionSkillUsage] = []
     var authorization = MissionAuthorization()
     var deliverables = MissionDeliverableSelection()
@@ -484,6 +616,9 @@ struct ResearchMission: Identifiable, Codable, Equatable {
         tasks = try c.decodeIfPresent([MissionTask].self, forKey: .tasks) ?? []
         events = try c.decodeIfPresent([MissionEvent].self, forKey: .events) ?? []
         artifacts = try c.decodeIfPresent([MissionArtifact].self, forKey: .artifacts) ?? []
+        feedback = try c.decodeIfPresent([MissionFeedback].self, forKey: .feedback) ?? []
+        lastRunID = try c.decodeIfPresent(UUID.self, forKey: .lastRunID)
+        lastResultMessageID = try c.decodeIfPresent(UUID.self, forKey: .lastResultMessageID)
         skillUsage = try c.decodeIfPresent([MissionSkillUsage].self, forKey: .skillUsage) ?? []
         authorization = try c.decodeIfPresent(MissionAuthorization.self, forKey: .authorization) ?? MissionAuthorization()
         deliverables = try c.decodeIfPresent(MissionDeliverableSelection.self, forKey: .deliverables) ?? MissionDeliverableSelection()

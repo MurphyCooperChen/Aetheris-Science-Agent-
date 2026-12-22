@@ -6,6 +6,10 @@ import Observation
 final class MissionStore {
     private(set) var missions: [ResearchMission] = []
     var lastError: String?
+    /// Set when the on-disk archive could not be read AND quarantined. Any
+    /// subsequent save would overwrite the recoverable original bytes, so the
+    /// save gate refuses to write until the operator resolves the archive.
+    private var loadFailed = false
 
     private let fileURL: URL
     private let directoryRoot: URL
@@ -108,11 +112,20 @@ final class MissionStore {
             lastError = "无法读取 Mission 列表：\(error.localizedDescription)"
             let target = fileURL.deletingLastPathComponent()
                 .appendingPathComponent("missions-corrupt-\(ISO8601DateFormatter().string(from: Date())).json")
-            try? fileManager.moveItem(at: fileURL, to: target)
+            do {
+                try fileManager.moveItem(at: fileURL, to: target)
+            } catch {
+                // Quarantine failed (name collision or permissions): the only
+                // copy of the data is still at fileURL. Block saves so a later
+                // upsert cannot overwrite it with an empty list.
+                loadFailed = true
+                lastError = "无法读取且未能隔离 Mission 列表，已暂停写入以保护原文件：\(error.localizedDescription)"
+            }
         }
     }
 
     private func save() {
+        guard !loadFailed else { return }
         do {
             let data = try encoder.encode(missions)
             try data.write(to: fileURL, options: .atomic)

@@ -181,6 +181,12 @@ enum PaperCompletionEngine {
     }
 
     static func makeTransfer(from original: ResearchPaper, newJournalName: String, reason: String) -> ResearchPaper {
+        // Rejected-but-unpublished transfers may reuse the research history;
+        // a published Paper may only branch through the post-publication path.
+        if original.isReadOnlyPublished,
+           let branch = try? PaperLifecycleEngine.makePostPublicationRevision(from: original, reason: reason) {
+            return branch
+        }
         var transfer = ResearchPaper(
             title: original.title,
             researchType: original.researchType,
@@ -254,6 +260,7 @@ enum PaperCompletionEngine {
         retrievedAt: Date = Date(),
         paper: inout ResearchPaper
     ) throws -> JournalProfile {
+        try PaperLifecycleEngine.ensureMutable(paper)
         guard let url = URL(string: sourceURL), let scheme = url.scheme,
               let host = url.host, !host.isEmpty,
               ["https", "http"].contains(scheme.lowercased()) else {
@@ -288,6 +295,7 @@ enum PaperCompletionEngine {
         fileURLs: [URL],
         journalName: String
     ) throws -> (paper: ResearchPaper, artifact: ArtifactVersion, directory: URL) {
+        try PaperLifecycleEngine.ensureMutable(paper)
         guard !fileURLs.isEmpty else { throw PaperCompletionError.emptySubmissionPackage }
         guard paper.submissions.contains(where: { $0.id == submissionID }) else {
             throw PaperCompletionError.unknownSubmission

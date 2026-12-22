@@ -78,6 +78,17 @@ final class PaperStore {
         var value = paper
         value.updatedAt = Date()
         if let index = snapshot.papers.firstIndex(where: { $0.id == paper.id }) {
+            let existing = snapshot.papers[index]
+            if existing.isReadOnlyPublished && !value.isReadOnlyPublished {
+                lastError = PaperLifecycleError.publishedPaperFrozen.localizedDescription
+                return
+            }
+            if existing.isReadOnlyPublished {
+                // Publication finalization happens before the first frozen
+                // save; all later aggregate writes are rejected here.
+                lastError = PaperLifecycleError.publishedPaperFrozen.localizedDescription
+                return
+            }
             snapshot.papers[index] = value
         } else {
             snapshot.papers.insert(value, at: 0)
@@ -101,6 +112,10 @@ final class PaperStore {
     }
 
     func delete(id: UUID) {
+        if let paper = paper(id: id), paper.isReadOnlyPublished {
+            lastError = PaperLifecycleError.publishedPaperFrozen.localizedDescription
+            return
+        }
         snapshot.papers.removeAll { $0.id == id }
         if snapshot.selectedPaperID == id {
             snapshot.selectedPaperID = snapshot.papers.first?.id

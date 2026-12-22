@@ -13,6 +13,9 @@ struct MissionFileBrowserView: View {
     @State private var category: MissionArtifactCategory?
     @State private var selectedURL: URL?
     @State private var copiedFeedback: String?
+    @State private var showingCleanup = false
+    @State private var cleanupCandidates: [String] = []
+    @State private var cleanupConfirmed = false
 
     enum Mode: String, CaseIterable {
         case artifacts = "产物"
@@ -52,6 +55,11 @@ struct MissionFileBrowserView: View {
                 .labelsHidden()
                 .frame(width: 150)
                 Spacer()
+                if mode == .files, !cleanupCandidates.isEmpty {
+                    Button("清理临时文件") { showingCleanup = true }
+                        .font(.system(size: 9))
+                        .help("只预览并删除 tmp/.tmp 下的临时锁文件")
+                }
                 Button { reload() } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.plain)
                     .help("刷新文件")
@@ -86,6 +94,40 @@ struct MissionFileBrowserView: View {
             }
         }
         .onAppear { reload() }
+        .sheet(isPresented: $showingCleanup) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("清理本任务的临时文件？")
+                    .font(.system(size: 15, weight: .semibold))
+                Text("仅下列 tmp/.tmp 目录中的 .tmp/.temp/.lock 文件会被删除；报告、原始数据、证据、代码和用户修改不在候选范围内。删除后不可恢复。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(CodexTheme.secondary)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(cleanupCandidates, id: \.self) { path in
+                            Text(path).font(.system(size: 9, design: .monospaced))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: 150)
+                .padding(8)
+                .background(CodexTheme.input, in: RoundedRectangle(cornerRadius: 7))
+                Toggle("我确认只删除上面列出的临时文件", isOn: $cleanupConfirmed)
+                    .font(.system(size: 10))
+                HStack {
+                    Spacer()
+                    Button("取消") { showingCleanup = false }
+                        .keyboardShortcut(.cancelAction)
+                    Button("删除 \(cleanupCandidates.count) 个临时文件", role: .destructive) {
+                        deleteCleanupCandidates()
+                    }
+                    .disabled(!cleanupConfirmed)
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(20)
+            .frame(width: 520)
+        }
         .onChange(of: root) { _, _ in
             selectedURL = nil
             reload()
@@ -261,6 +303,43 @@ struct MissionFileBrowserView: View {
 
     private func reload() {
         snapshot = MissionFileBrowserLoader.load(root: root)
+        let registered = Set((mission?.artifacts ?? []).map(\.relativePath))
+        cleanupCandidates = InterruptCleanupPolicy.removablePaths(
+            from: snapshot.flatten().filter { !$0.isDirectory }.map(\.relativePath),
+            protectedPaths: registered
+        )
+    }
+
+    private func deleteCleanupCandidates() {
+        let protected = Set((mission?.artifacts ?? []).map(\.relativePath))
+        let approved = InterruptCleanupPolicy.removablePaths(from: cleanupCandidates, protectedPaths: protected)
+        var deleted: [String] = []
+        var failures: [String] = []
+        for path in approved {
+            guard let url = MissionArtifactLibrary.secureURL(relativePath: path, directory: root) else {
+                failures.append(path)
+                continue
+            }
+            do {
+                try FileManager.default.removeItem(at: url)
+                deleted.append(path)
+            } catch {
+                failures.append(path)
+            }
+        }
+        if let mission, var updated = store?.mission(id: mission.id) {
+            updated.events.append(MissionEvent(
+                kind: "temporary_files_cleaned",
+                title: "清理临时文件",
+                detail: "已删除：\(deleted.joined(separator: "\n"))\n失败：\(failures.joined(separator: "\n"))",
+                taskID: nil
+            ))
+            store?.upsert(updated)
+            store?.saveTimeline(for: updated)
+        }
+        cleanupConfirmed = false
+        showingCleanup = false
+        reload()
     }
 
     private func copy(_ path: String?) {

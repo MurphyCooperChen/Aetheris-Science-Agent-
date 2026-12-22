@@ -8,15 +8,23 @@ extension Notification.Name {
     static let labCrewCloseSettings = Notification.Name("LabCrewCloseSettings")
     static let labCrewNewTask = Notification.Name("LabCrewNewTask")
     static let labCrewModelSettingsDidFinish = Notification.Name("LabCrewModelSettingsDidFinish")
+    static let researchOSToggleSidebar = Notification.Name("ResearchOSToggleSidebar")
 }
 
 @main
 struct ResearchOSApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var workspaceManager = WorkspaceManager()
+    @State private var workspaceManager: WorkspaceManager
     @State private var session: WorkspaceSession?
     @State private var windows = WindowManager()
     @State private var didAttemptWorkspaceRestore = false
+
+    init() {
+        if AgentMCPStdio.runIfRequested() {
+            // runIfRequested 在 stdio 结束后退出；此分支仅防止继续构建 UI。
+        }
+        _workspaceManager = State(initialValue: WorkspaceManager())
+    }
 
     var body: some Scene {
         WindowGroup("Aetheris") {
@@ -82,6 +90,17 @@ struct ResearchOSApp: App {
                     session?.workflowStore.save()
                 }
                 .keyboardShortcut("s", modifiers: .command)
+            }
+            CommandGroup(after: .saveItem) {
+                Button("全局搜索…") {
+                    NotificationCenter.default.post(name: .researchOSShowGlobalSearch, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .help("搜索对话、任务、论文、工作流、产物和文件")
+                Button("隐藏或显示侧栏") {
+                    NotificationCenter.default.post(name: .researchOSToggleSidebar, object: nil)
+                }
+                .keyboardShortcut("s", modifiers: [.command, .control])
             }
             CommandGroup(replacing: .help) {
                 Button("Aetheris 使用帮助") {

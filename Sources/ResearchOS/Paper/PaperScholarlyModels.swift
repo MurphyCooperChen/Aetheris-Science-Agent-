@@ -18,6 +18,11 @@ struct ManuscriptSection: Identifiable, Codable, Equatable {
     @PaperDefaulted var content: String = ""
     @PaperDefaulted var status: String = "candidate"
     @PaperDefaulted var ordinal: Int = 0
+    @PaperDefaulted var sourceArtifactIDs: [UUID] = []
+    @PaperDefaulted var needsRecheck = false
+    @PaperDefaulted var recheckReason: String = ""
+    @PaperDefaulted var recheckedAt: Date?
+    @PaperDefaulted var recheckedBy: String = ""
     @PaperDefaulted var updatedAt: Date = Date()
 
     init(id: UUID = UUID(), kind: ManuscriptSectionKind, heading: String = "") {
@@ -35,6 +40,8 @@ struct ManuscriptRevision: Identifiable, Codable, Equatable {
     @PaperDefaulted var artifactVersionID: UUID?
     @PaperDefaulted var changeSummary: String = ""
     @PaperDefaulted var createdAt: Date = Date()
+    @PaperDefaulted var createdBy: String = "local user"
+    @PaperDefaulted var isFrozen = false
     @PaperDefaulted var sections: [ManuscriptSection] = []
 
     init(id: UUID = UUID(), version: Int = 1, label: String = "draft") {

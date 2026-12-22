@@ -27,11 +27,15 @@ struct ModelRouter {
         }.first
     }
 
-    func client(for task: MissionTask) throws -> (profile: ModelProfile, client: any AgentModelClient) {
+    /// 云端 profile 必须携带当前账户的会话令牌；此前传空字符串会让
+    /// Mission 规划/执行和画布 AI 规划直接收到 401，而普通对话正常。
+    func client(for task: MissionTask) async throws -> (profile: ModelProfile, client: any AgentModelClient) {
         guard let profile = profile(for: task) else { throw WorkflowExecutionError.noModel }
         let key: String
         if profile.provider == .aetherisCloud {
-            key = ""
+            // 有个人账户会话时携带并在到期前刷新；没有会话时保持空令牌，
+            // 使用内置免费试用通道（服务端允许匿名试用，不能强制登录）。
+            key = (try? await CloudSessionCoordinator.shared.validAccessToken()) ?? ""
         } else {
             key = try KeychainStore.shared.read(for: profile.id) ?? ""
         }

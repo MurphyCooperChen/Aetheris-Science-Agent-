@@ -10,14 +10,29 @@ struct ResearchToolResult {
     var workspaceProposal: AgentWorkspaceToolProposal?
     var updatedPlan: AgentPlan?
     var artifactPaths: [String] = []
+    var memoryProposal: AgentMemoryProposal?
+    var canvasProposal: AgentCanvasProposal?
 }
 
 @MainActor
 final class ResearchToolRegistry {
     private let store: WorkspaceStore
     private let maxCharacters = 24_000
+    /// 新循环注入的逐路径读取门禁；旧循环为 nil（沿用调用前统一权限/审批）。
+    var readPathAllowed: ((String) -> Bool)?
+
     private var workspace: AgentWorkspaceTools {
-        AgentWorkspaceTools(rootURL: store.supportDirectory, writeGate: store.writeGate)
+        var tools = AgentWorkspaceTools(rootURL: store.supportDirectory, writeGate: store.writeGate)
+        tools.readPathAllowed = readPathAllowed
+        return tools
+    }
+
+    private func memoryLayer(context: AgentContext) -> AgentMemoryLayer {
+        AgentMemoryLayer(
+            workspaceRoot: store.supportDirectory,
+            missionID: context.missionID,
+            writeGate: store.writeGate
+        )
     }
 
     init(store: WorkspaceStore) {
@@ -61,7 +76,7 @@ final class ResearchToolRegistry {
                 description: "检索 Crossref 公开文献元数据。查询发送到外部服务前必须由用户批准；不会自动下载 PDF 或写入文献库。",
                 parametersJSON: #"{"type":"object","properties":{"query":{"type":"string","maxLength":500},"max_results":{"type":"integer","minimum":1,"maximum":20}},"required":["query"],"additionalProperties":false}"#
             ),
-        ] + ResearchToolRegistry.workspaceToolDefinitions + [
+        ] + ResearchToolRegistry.workspaceToolDefinitions + AgentMemoryLayer.toolDefinitions + [
             ModelToolDefinition(
                 name: "propose_research_note",
                 description: "提出一份新建研究笔记或报告的草稿。此工具不会直接写入；必须等待用户审批。content 使用 Markdown，引用使用 [citation:论文UUID:页码或位置]。",
@@ -81,6 +96,11 @@ final class ResearchToolRegistry {
             return try readPaper(arguments: arguments, context: context)
         case "read_dataset_summary":
             return try readDataset(arguments: arguments, context: context)
+        case "memory_read_topic", "propose_memory":
+            let result = try memoryLayer(context: context).executeTool(
+                name: name, argumentsJSON: argumentsJSON, context: context
+            )
+            return ResearchToolResult(content: result.content, memoryProposal: result.proposal)
         case "propose_research_note":
             return try proposeNote(arguments: arguments, context: context)
         case "read_file":
@@ -430,6 +450,8 @@ struct AgentContext {
     /// 工作区级 PROJECT_MEMORY.md；新会话和上下文压缩后用于接力。
     var projectMemoryContext: String?
     var reasoningEffort: ReasoningEffort?
+    /// 可选 Mission 目录标识，用于任务级 MEMORY.md。
+    var missionID: UUID?
     /// Set by Runtime for each tool call so write proposals cannot be mixed
     /// with another call in the same conversation.
     var toolCallID: String = ""

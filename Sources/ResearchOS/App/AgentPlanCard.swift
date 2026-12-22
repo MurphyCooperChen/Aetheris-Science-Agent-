@@ -5,16 +5,30 @@ struct AgentPlanCard: View {
     let steps: [AgentTaskStep]
     let isRunning: Bool
     let onSave: (AgentPlan) -> Void
+    var onGenerateCanvas: (() async throws -> UUID?)?
+    var onLocateNode: ((UUID) -> Void)?
 
     @State private var editing = false
     @State private var draft: AgentPlan
     @State private var errorMessage: String?
+    @State private var showingCanvasConfirmation = false
+    @State private var isGeneratingCanvas = false
+    @State private var canvasMessage: String?
 
-    init(plan: AgentPlan, steps: [AgentTaskStep], isRunning: Bool, onSave: @escaping (AgentPlan) -> Void) {
+    init(
+        plan: AgentPlan,
+        steps: [AgentTaskStep],
+        isRunning: Bool,
+        onSave: @escaping (AgentPlan) -> Void,
+        onGenerateCanvas: (() async throws -> UUID?)? = nil,
+        onLocateNode: ((UUID) -> Void)? = nil
+    ) {
         self.plan = plan
         self.steps = steps
         self.isRunning = isRunning
         self.onSave = onSave
+        self.onGenerateCanvas = onGenerateCanvas
+        self.onLocateNode = onLocateNode
         _draft = State(initialValue: plan)
     }
 
@@ -29,13 +43,22 @@ struct AgentPlanCard: View {
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(CodexTheme.tertiary)
                 Spacer()
+                if onGenerateCanvas != nil, !editing {
+                    Button(isGeneratingCanvas ? "生成中…" : "生成到画布") {
+                        showingCanvasConfirmation = true
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .medium))
+                    .disabled(isRunning || isGeneratingCanvas)
+                    .help("为尚未映射的步骤新增 Agent 分析节点和依赖边；写入前再次确认")
+                }
                 Button(editing ? "取消" : "编辑") {
                     if editing { draft = plan }
                     editing.toggle()
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 10))
-                .disabled(isRunning)
+                .disabled(isRunning || isGeneratingCanvas)
             }
 
             if editing {
@@ -76,6 +99,18 @@ struct AgentPlanCard: View {
                             }
                         }
                         Spacer()
+                        if let nodeID = step.canvasNodeID, let onLocateNode {
+                            Button {
+                                onLocateNode(nodeID)
+                            } label: {
+                                Image(systemName: "scope")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 9))
+                            .foregroundStyle(CodexTheme.blue)
+                            .help("在画布中定位此步骤对应的节点")
+                            .disabled(isGeneratingCanvas)
+                        }
                         Text(step.status.title)
                             .font(.system(size: 8.5))
                             .foregroundStyle(color(for: step))
@@ -86,6 +121,9 @@ struct AgentPlanCard: View {
             if let errorMessage {
                 Text(errorMessage).font(.system(size: 9)).foregroundStyle(.red)
             }
+            if let canvasMessage {
+                Text(canvasMessage).font(.system(size: 9)).foregroundStyle(CodexTheme.orange)
+            }
             Text("计划用于组织步骤，不会自动批准写入、删除、命令或外发操作。")
                 .font(.system(size: 8.5))
                 .foregroundStyle(CodexTheme.tertiary)
@@ -95,6 +133,34 @@ struct AgentPlanCard: View {
         .overlay { RoundedRectangle(cornerRadius: 9).stroke(CodexTheme.border) }
         .onChange(of: plan) { _, newValue in
             if !editing { draft = newValue }
+        }
+        .confirmationDialog(
+            "将计划生成到画布？",
+            isPresented: $showingCanvasConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("确认生成缺失节点") {
+                generateCanvas()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只为尚未映射的步骤新增节点与依赖边，不覆盖现有布局，也不会自动运行。写入后仍可在画布中检查和修改。")
+        }
+    }
+
+    private func generateCanvas() {
+        guard let onGenerateCanvas else { return }
+        isGeneratingCanvas = true
+        errorMessage = nil
+        canvasMessage = nil
+        Task { @MainActor in
+            defer { isGeneratingCanvas = false }
+            do {
+                _ = try await onGenerateCanvas()
+                canvasMessage = "已处理计划与画布映射。若有未连接依赖，请查看结果提示并在画布中手动连接。"
+            } catch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 

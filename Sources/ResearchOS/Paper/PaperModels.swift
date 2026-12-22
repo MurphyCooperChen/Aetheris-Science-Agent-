@@ -221,6 +221,15 @@ extension PaperStageStatus: PaperDefaultProviding {}
 enum PaperStatus: String, Codable {
     case active, paused, rejected, published, archived
     static var paperDefault: Self { .active }
+    var displayName: String {
+        switch self {
+        case .active: "进行中"
+        case .paused: "已暂停"
+        case .rejected: "已拒稿"
+        case .published: "已发表"
+        case .archived: "已归档"
+        }
+    }
 }
 
 extension PaperStatus: PaperDefaultProviding {}
@@ -303,7 +312,17 @@ enum GateAutomaticResult: String, Codable {
     var isBlockingFailure: Bool { self == .fail }
 }
 
-extension GateAutomaticResult: PaperDefaultProviding {}
+extension GateAutomaticResult: PaperDefaultProviding {
+    var humanTitle: String {
+        switch self {
+        case .pass: "人工通过"
+        case .warn: "人工接受警告"
+        case .fail: "人工失败"
+        case .unavailable: "待核验"
+        case .notApplicable: "人工判定不适用"
+        }
+    }
+}
 
 enum GateDecision: String, Codable {
     case pending, approved, changesRequested, redirected
@@ -319,7 +338,31 @@ struct GateCheck: Identifiable, Codable, Equatable {
     @PaperDefaulted var automaticResult: GateAutomaticResult = .unavailable
     @PaperDefaulted var evidenceRefs: [String] = []
     @PaperDefaulted var detail: String = ""
+    /// Legacy boolean remains readable. New decisions use humanDecision so a
+    /// warning, failure or N/A cannot be confused with a plain verification.
     @PaperDefaulted var humanVerified = false
+    @PaperDefaulted var humanDecision: GateAutomaticResult?
+    @PaperDefaulted var humanReason: String = ""
+    @PaperDefaulted var decidedBy: String = ""
+    @PaperDefaulted var humanDecidedAt: Date?
+    @PaperDefaulted var notApplicableSourceNodeID: String?
+    @PaperDefaulted var notApplicableReason: String = ""
+    @PaperDefaulted var relevancePropagatedAt: Date?
+    @PaperDefaulted var humanDecisionStaleAt: Date?
+    @PaperDefaulted var humanDecisionStaleReason: String = ""
+    @PaperDefaulted var evidenceInvalidatedAt: Date?
+
+    var effectiveResult: GateAutomaticResult {
+        if humanDecisionStaleAt == nil {
+            if let humanDecision { return humanDecision }
+            if humanVerified { return .pass }
+        }
+        return automaticResult
+    }
+
+    var hasCurrentHumanDecision: Bool {
+        humanDecisionStaleAt == nil && (humanDecision != nil || humanVerified || humanDecidedAt != nil)
+    }
 
     init(id: UUID = UUID(), nodeID: String = "", title: String, result: GateAutomaticResult = .unavailable, detail: String = "") {
         self.id = id
@@ -563,6 +606,10 @@ struct DataExclusionRecord: Identifiable, Codable, Equatable {
     @PaperDefaulted var proposedBy: String = "agent"
     @PaperDefaulted var approvedByHuman = false
     @PaperDefaulted var approvedAt: Date?
+    @PaperDefaulted var approvedBy: String = ""
+    @PaperDefaulted var sourceArtifactIDs: [UUID] = []
+    @PaperDefaulted var affectedArtifactIDs: [UUID] = []
+    @PaperDefaulted var status: String = "proposed"
 
     init(id: UUID = UUID(), target: String = "", reason: String = "") {
         self.id = id
@@ -641,12 +688,22 @@ struct SupplementExperimentRequest: Identifiable, Codable, Equatable {
     var id: UUID
     @PaperDefaulted var reason: String = ""
     @PaperDefaulted var linkedIssueIDs: [UUID] = []
+    @PaperDefaulted var linkedReviewCommentIDs: [UUID] = []
+    @PaperDefaulted var linkedSubmissionID: UUID?
+    @PaperDefaulted var linkedRoundID: UUID?
+    @PaperDefaulted var existingDataArtifactIDs: [UUID] = []
+    @PaperDefaulted var targetNodeIDs: [String] = []
     @PaperDefaulted var targetNodeID: String = "N08"
+    @PaperDefaulted var missionID: UUID?
     @PaperDefaulted var status: String = "requested"
     @PaperDefaulted var resultSummary: String = ""
     @PaperDefaulted var resultArtifactIDs: [UUID] = []
     @PaperDefaulted var downstreamInvalidated = false
+    @PaperDefaulted var affectedArtifactIDs: [UUID] = []
     @PaperDefaulted var requestedAt: Date = Date()
+    @PaperDefaulted var missionCreatedAt: Date?
+    @PaperDefaulted var resultRecordedAt: Date?
+    @PaperDefaulted var confirmedBy: String = ""
 
     init(id: UUID = UUID(), reason: String = "") {
         self.id = id
@@ -749,6 +806,12 @@ struct ArtifactVersion: Identifiable, Codable, Equatable {
     @PaperDefaulted var sha256: String = ""
     @PaperDefaulted var byteCount: Int = 0
     @PaperDefaulted var sourceRunID: UUID?
+    @PaperDefaulted var sourceNodeID: String = ""
+    @PaperDefaulted var acquisitionMetadata: [String: String] = [:]
+    @PaperDefaulted var sourceArtifactID: UUID?
+    @PaperDefaulted var experimentRecord: String = ""
+    @PaperDefaulted var isOriginalReadOnly = false
+    @PaperDefaulted var supersedesArtifactID: UUID?
     /// For metadata copied into a transfer branch, the Paper that owns the
     /// original bytes and relativePath. Nil means this Paper owns the file.
     @PaperDefaulted var sourcePaperID: UUID?
@@ -816,7 +879,16 @@ struct ResearchPaper: Identifiable, Codable, Equatable {
     @PaperDefaulted var proofItems: [ProofCheckItem] = []
     @PaperDefaulted var publications: [PublicationRecord] = []
     @PaperDefaulted var postPublicationCitations: [PostPublicationCitation] = []
+    @PaperDefaulted var isPublicationFrozen = false
+    @PaperDefaulted var publishedAt: Date?
+    @PaperDefaulted var publicationArtifactIDs: [UUID] = []
     @PaperDefaulted var auditEvents: [PaperAuditEvent] = []
+
+    /// Published Papers are immutable. A post-publication revision is always a
+    /// new branch, so generic mutation entry points fail closed.
+    var isReadOnlyPublished: Bool {
+        status == .published || isPublicationFrozen
+    }
 
     init(
         id: UUID = UUID(),

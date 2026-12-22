@@ -40,6 +40,57 @@ final class AgentWorkspaceToolsTests: XCTestCase {
         XCTAssertFalse(grep.contains("b.csv"))
     }
 
+    func testSearchResultCapLargeFileAndOutOfRangeAreDistinguishable() throws {
+        let (root, _, tools) = try makeWorkspace()
+        let many = root.appendingPathComponent("many", isDirectory: true)
+        try FileManager.default.createDirectory(at: many, withIntermediateDirectories: true)
+        for index in 0..<55 {
+            try "needle \(index)\n".write(
+                to: many.appendingPathComponent("match-\(index).txt"),
+                atomically: true, encoding: .utf8
+            )
+        }
+
+        let glob = try tools.glob(arguments: ["pattern": "*.txt", "path": "many"])
+        let globLines = glob.components(separatedBy: "\n").filter { $0.hasSuffix(".txt") }
+        XCTAssertEqual(globLines.count, 50)
+        XCTAssertTrue(glob.contains("50"))
+        XCTAssertTrue(glob.contains("上限") || glob.contains("可能还有更多"))
+        let allNames = (0..<55).map { "match-\($0).txt" }
+        XCTAssertTrue(allNames.contains { !glob.contains($0) }, "达到上限时必须至少省略一个匹配文件")
+
+        let grep = try tools.grep(arguments: ["pattern": "needle", "path": "many", "glob": "*.txt"])
+        let grepMatches = grep.components(separatedBy: "\n").filter { $0.contains(":1:") }
+        XCTAssertEqual(grepMatches.count, 50)
+        XCTAssertTrue(grep.contains("50"))
+        XCTAssertTrue(grep.contains("截断") || grep.contains("上限"))
+
+        let large = root.appendingPathComponent("large.txt")
+        try (0..<2_500).map { "line \($0)" }.joined(separator: "\n")
+            .write(to: large, atomically: true, encoding: .utf8)
+        let window = try tools.readFile(arguments: ["path": "large.txt", "start_line": 1, "max_lines": 200])
+        XCTAssertTrue(window.contains("共 2500 行"))
+        XCTAssertTrue(window.contains("第 1–200 行"))
+        let outOfRange = try tools.readFile(arguments: ["path": "large.txt", "start_line": 9_999, "max_lines": 20])
+        XCTAssertTrue(outOfRange.contains("[超出范围]"))
+        XCTAssertTrue(outOfRange.contains("共 2500 行"))
+        XCTAssertFalse(outOfRange.contains("[空结果]"))
+
+        let empty = root.appendingPathComponent("empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        let emptyResult = try tools.listDirectory(arguments: ["path": "empty"])
+        XCTAssertTrue(emptyResult.contains("空目录"))
+        let emptySearch = try tools.glob(arguments: ["pattern": "*.none", "path": "empty"])
+        XCTAssertTrue(emptySearch.contains("[空结果]"))
+        XCTAssertFalse(emptySearch.contains("[超出范围]"))
+
+        let oversized = root.appendingPathComponent("oversized.txt")
+        try Data(repeating: 0x61, count: 600_000).write(to: oversized)
+        let byteLimit = try tools.readFile(arguments: ["path": "oversized.txt"])
+        XCTAssertTrue(byteLimit.contains("超过单次文本读取上限"))
+        XCTAssertFalse(byteLimit.contains("aaaa"), "超大文件不得把正文返回模型")
+    }
+
     func testPathTraversalAbsoluteAndSymlinkEscapeAreRejected() throws {
         let (root, _, tools) = try makeWorkspace()
         let outside = root.deletingLastPathComponent().appendingPathComponent("outside-\(UUID().uuidString)")

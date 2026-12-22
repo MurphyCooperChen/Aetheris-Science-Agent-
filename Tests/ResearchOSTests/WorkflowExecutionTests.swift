@@ -33,7 +33,7 @@ final class WorkflowExecutionTests: XCTestCase {
         let python = registry.definition(for: "python")!.makeNode(x: 0, y: 0)
         workflow = ResearchWorkflow(projectID: projectID, nodes: [python])
         issues = validator.validate(workflow)
-        XCTAssertTrue(issues.contains { $0.message.contains("尚未开放") })
+        XCTAssertTrue(issues.contains { $0.message.contains("当前不可用") })
 
         workflow = ResearchWorkflow(projectID: projectID, nodes: [])
         issues = validator.validate(workflow)
@@ -1196,6 +1196,179 @@ final class WorkflowExecutionTests: XCTestCase {
         XCTAssertTrue(loaded.outputs.contains { $0.id == "manifest" })
     }
 
+    func testResumeCreatesLinkedRunAndSecondConcurrentResumeIsRejected() async throws {
+        let directory = temporaryDirectory()
+        defer { remove(directory) }
+        let workspace = WorkspaceStore(storageDirectory: directory)
+        let agentStore = AgentStore(storageDirectory: directory)
+        let workflowStore = WorkflowStore(storageDirectory: directory)
+        let projectID = try XCTUnwrap(workspace.projects.first?.id)
+        let registry = WorkflowNodeRegistry()
+        let counting = CountingCacheExecutor()
+        registry.register(WorkflowNodeDefinition(
+            kind: "test_resume_source", title: "源", category: "测试", symbol: "text",
+            outputs: [.output("report", "报告", .markdown)]
+        ), executor: counting)
+        let node = registry.definition(for: "test_resume_source")!.makeNode(x: 0, y: 0)
+        let workflow = ResearchWorkflow(projectID: projectID, nodes: [node])
+        let execution = WorkflowExecutionViewModel(workflowStore: workflowStore, workspaceStore: workspace, agentStore: agentStore, registry: registry)
+        execution.run(workflow: workflow, runtime: nil)
+        try await waitUntil { !execution.isRunning }
+        let oldRun = try XCTUnwrap(execution.run)
+        var interrupted = oldRun
+        interrupted.status = .interrupted
+        interrupted.finishedAt = Date()
+        workflowStore.recordRun(interrupted)
+
+        let newID = try execution.resume(from: oldRun.id, runtime: nil)
+        XCTAssertThrowsError(try execution.resume(from: oldRun.id, runtime: nil)) { error in
+            XCTAssertEqual(error as? WorkflowResumeError, .runActive)
+        }
+        try await waitUntil { !execution.isRunning }
+        let resumed = try XCTUnwrap(execution.run)
+        XCTAssertEqual(resumed.id, newID)
+        XCTAssertEqual(resumed.parentRunID, oldRun.id)
+        XCTAssertEqual(resumed.rootRunID, oldRun.id)
+        XCTAssertEqual(resumed.reason, "resume")
+        XCTAssertEqual(resumed.state(for: node.id)?.cacheHit, true)
+        XCTAssertEqual(counting.callCount, 1)
+        XCTAssertTrue(resumed.events.contains { $0.kind == "run_continued" && $0.parentRunID == oldRun.id })
+        XCTAssertEqual(try workflowStore.loadRun(id: oldRun.id).status, .interrupted)
+    }
+
+    func testScopedNodeRerunDoesNotExecuteDownstreamAndMarksItPreserved() async throws {
+        let directory = temporaryDirectory()
+        defer { remove(directory) }
+        let workspace = WorkspaceStore(storageDirectory: directory)
+        let agentStore = AgentStore(storageDirectory: directory)
+        let workflowStore = WorkflowStore(storageDirectory: directory)
+        let projectID = try XCTUnwrap(workspace.projects.first?.id)
+        let registry = WorkflowNodeRegistry()
+        let sourceCount = CountingCacheExecutor()
+        let middleCount = CountingCacheExecutor()
+        let downstreamCount = CountingCacheExecutor()
+        registry.register(WorkflowNodeDefinition(kind: "test_scope_source", title: "源", category: "测试", symbol: "text", outputs: [.output("text", "文本", .text)]), executor: sourceCount)
+        registry.register(WorkflowNodeDefinition(kind: "test_scope_middle", title: "中间", category: "测试", symbol: "text", inputs: [.input("text", "文本", .text, required: false)], outputs: [.output("text", "文本", .text)]), executor: middleCount)
+        registry.register(WorkflowNodeDefinition(kind: "test_scope_down", title: "下游", category: "测试", symbol: "text", inputs: [.input("text", "文本", .text, required: false)], outputs: [.output("text", "文本", .text)]), executor: downstreamCount)
+        let source = registry.definition(for: "test_scope_source")!.makeNode(x: 0, y: 0)
+        let middle = registry.definition(for: "test_scope_middle")!.makeNode(x: 300, y: 0)
+        let down = registry.definition(for: "test_scope_down")!.makeNode(x: 600, y: 0)
+        let workflow = ResearchWorkflow(projectID: projectID, nodes: [source, middle, down], edges: [
+            WorkflowEdge(sourceNodeID: source.id, sourcePortID: "text", targetNodeID: middle.id, targetPortID: "text"),
+            WorkflowEdge(sourceNodeID: middle.id, sourcePortID: "text", targetNodeID: down.id, targetPortID: "text")
+        ])
+        let execution = WorkflowExecutionViewModel(workflowStore: workflowStore, workspaceStore: workspace, agentStore: agentStore, registry: registry)
+        execution.run(workflow: workflow, runtime: nil)
+        try await waitUntil { !execution.isRunning }
+        let oldRun = try XCTUnwrap(execution.run)
+        let plan = try XCTUnwrap(WorkflowRerunPlan(workflow: workflow, targetNodeID: middle.id, scope: .nodeOnly))
+        execution.retry(plan: plan, workflow: workflow, runtime: nil)
+        try await waitUntil { !execution.isRunning }
+        let newRun = try XCTUnwrap(execution.run)
+        XCTAssertEqual(newRun.parentRunID, oldRun.id)
+        XCTAssertEqual(newRun.affectedNodeIDs, [middle.id])
+        XCTAssertEqual(middleCount.callCount, 2)
+        XCTAssertEqual(sourceCount.callCount, 1)
+        XCTAssertEqual(downstreamCount.callCount, 1)
+        XCTAssertEqual(newRun.state(for: down.id)?.preservedOutOfScope, true)
+        XCTAssertEqual(newRun.state(for: down.id)?.cacheHit, false)
+        XCTAssertEqual(newRun.state(for: source.id)?.status, .succeeded)
+    }
+
+    func testChangedUpstreamForcesDownstreamRecomputeEvenWhenPayloadLooksSame() async throws {
+        let directory = temporaryDirectory()
+        defer { remove(directory) }
+        let workspace = WorkspaceStore(storageDirectory: directory)
+        let agentStore = AgentStore(storageDirectory: directory)
+        let workflowStore = WorkflowStore(storageDirectory: directory)
+        let projectID = try XCTUnwrap(workspace.projects.first?.id)
+        let registry = WorkflowNodeRegistry()
+        let source = MutableTextExecutor(text: "v1")
+        let middle = CountingCacheExecutor()
+        let sink = CountingCacheExecutor()
+        registry.register(WorkflowNodeDefinition(kind: "test_invalidation_source", title: "源", category: "测试", symbol: "text", outputs: [.output("text", "文本", .text)]), executor: source)
+        registry.register(WorkflowNodeDefinition(kind: "test_invalidation_middle", title: "中间", category: "测试", symbol: "text", inputs: [.input("text", "文本", .text, required: false)], outputs: [.output("report", "报告", .markdown)]), executor: middle)
+        registry.register(WorkflowNodeDefinition(kind: "test_invalidation_sink", title: "下游", category: "测试", symbol: "text", inputs: [.input("report", "报告", .markdown, required: false)], outputs: [.output("report", "报告", .markdown)]), executor: sink)
+        var a = registry.definition(for: "test_invalidation_source")!.makeNode(x: 0, y: 0)
+        let b = registry.definition(for: "test_invalidation_middle")!.makeNode(x: 300, y: 0)
+        let c = registry.definition(for: "test_invalidation_sink")!.makeNode(x: 600, y: 0)
+        var workflow = ResearchWorkflow(projectID: projectID, nodes: [a, b, c], edges: [
+            WorkflowEdge(sourceNodeID: a.id, sourcePortID: "text", targetNodeID: b.id, targetPortID: "text"),
+            WorkflowEdge(sourceNodeID: b.id, sourcePortID: "report", targetNodeID: c.id, targetPortID: "report")
+        ])
+        workflow.version = 1
+        let execution = WorkflowExecutionViewModel(workflowStore: workflowStore, workspaceStore: workspace, agentStore: agentStore, registry: registry)
+        execution.run(workflow: workflow, runtime: nil)
+        try await waitUntil { !execution.isRunning }
+        XCTAssertEqual(middle.callCount, 1)
+        XCTAssertEqual(sink.callCount, 1)
+
+        source.text = "v2"
+        a.parameters["instruction"] = .string("changed-source-config")
+        workflow.nodes[0] = a
+        execution.retryFailedNodes(workflow: workflow, runtime: nil)
+        try await waitUntil { !execution.isRunning }
+        XCTAssertEqual(middle.callCount, 2, "上游输入变化必须使中间节点失效")
+        XCTAssertEqual(sink.callCount, 2, "失效必须沿下游传播，不能因输出碰巧相同而复用")
+        XCTAssertEqual(execution.run?.state(for: a.id)?.cacheHit, false)
+        XCTAssertEqual(execution.run?.state(for: b.id)?.cacheHit, false)
+        XCTAssertEqual(execution.run?.state(for: c.id)?.cacheHit, false)
+    }
+
+    func testEnabledAnnotationConstraintEntersNodeContextAndCacheKey() async throws {
+        let directory = temporaryDirectory()
+        defer { remove(directory) }
+        let workspace = WorkspaceStore(storageDirectory: directory)
+        let agentStore = AgentStore(storageDirectory: directory)
+        let workflowStore = WorkflowStore(storageDirectory: directory)
+        let projectID = try XCTUnwrap(workspace.projects.first?.id)
+        let registry = WorkflowNodeRegistry()
+        let node = registry.definition(for: "agent_analysis")!.makeNode(x: 0, y: 0)
+        let annotation = WorkflowAnnotation(
+            text: "必须保留原始 DOI，不得补全缺失引文",
+            x: 0, y: 0, width: 180,
+            isExecutionConstraint: true,
+            targetNodeIDs: [node.id]
+        )
+        let workflow = ResearchWorkflow(projectID: projectID, nodes: [node], annotations: [annotation])
+        let client = SharedStubModelClient()
+        let execution = WorkflowExecutionViewModel(workflowStore: workflowStore, workspaceStore: workspace, agentStore: agentStore, registry: registry)
+        execution.run(workflow: workflow, runtime: nil, client: client)
+        try await waitUntil { !execution.isRunning }
+        XCTAssertEqual(execution.run?.status, .succeeded)
+        let packet = try XCTUnwrap(execution.run?.state(for: node.id)?.contextPacket)
+        XCTAssertTrue(packet.systemPrompt.contains("必须保留原始 DOI"))
+        XCTAssertNotNil(execution.run?.state(for: node.id)?.cacheKey)
+        XCTAssertTrue(execution.run?.events.contains { $0.kind == "constraints_applied" } == true)
+    }
+
+    func testStopEventContainsCompletedNodesAndRelativeArtifactPaths() async throws {
+        let directory = temporaryDirectory()
+        defer { remove(directory) }
+        let workspace = WorkspaceStore(storageDirectory: directory)
+        let agentStore = AgentStore(storageDirectory: directory)
+        let workflowStore = WorkflowStore(storageDirectory: directory)
+        let projectID = try XCTUnwrap(workspace.projects.first?.id)
+        let registry = WorkflowNodeRegistry()
+        let source = registry.definition(for: "test_stop_source") ?? WorkflowNodeDefinition(kind: "test_stop_source", title: "源", category: "测试", symbol: "text", outputs: [.output("file", "文件", .fileRefs)])
+        registry.register(source, executor: FixedOutputExecutor(outputs: ["file": WorkflowValue(payload: .fileRefs([WorkflowFileRef(relativePath: "report.md", fileName: "report.md", byteCount: 10)]))]))
+        registry.register(WorkflowNodeDefinition(kind: "test_stop_block", title: "阻塞", category: "测试", symbol: "pause", inputs: [.input("file", "文件", .fileRefs, required: false)]), executor: BlockingExecutor())
+        let a = source.makeNode(x: 0, y: 0)
+        let b = registry.definition(for: "test_stop_block")!.makeNode(x: 300, y: 0)
+        let workflow = ResearchWorkflow(projectID: projectID, nodes: [a, b], edges: [
+            WorkflowEdge(sourceNodeID: a.id, sourcePortID: "file", targetNodeID: b.id, targetPortID: "file")
+        ])
+        let execution = WorkflowExecutionViewModel(workflowStore: workflowStore, workspaceStore: workspace, agentStore: agentStore, registry: registry)
+        execution.run(workflow: workflow, runtime: nil)
+        try await waitUntil { execution.run?.state(for: b.id)?.status == .running }
+        execution.cancel()
+        try await waitUntil { !execution.isRunning }
+        let event = try XCTUnwrap(execution.run?.events.first { $0.kind == "stop_requested" })
+        XCTAssertTrue(event.nodeIDs.contains(a.id))
+        XCTAssertTrue(event.relativePaths.contains("report.md"))
+        XCTAssertFalse(event.detail.contains(directory.path))
+    }
+
     private func temporaryDirectory() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     }
@@ -1232,6 +1405,15 @@ private final class SharedStubModelClient: AgentModelClient {
 private struct FixedOutputExecutor: WorkflowNodeExecutor {
     let outputs: [String: WorkflowValue]
     func execute(node: WorkflowNode, context: WorkflowExecutionContext) async throws -> [String: WorkflowValue] { outputs }
+}
+
+@MainActor
+private final class MutableTextExecutor: WorkflowNodeExecutor {
+    var text: String
+    init(text: String) { self.text = text }
+    func execute(node: WorkflowNode, context: WorkflowExecutionContext) async throws -> [String: WorkflowValue] {
+        ["text": WorkflowValue(payload: .text(text))]
+    }
 }
 
 @MainActor

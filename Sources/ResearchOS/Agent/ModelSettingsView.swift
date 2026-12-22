@@ -162,7 +162,14 @@ struct ModelSettingsView: View {
                                 .foregroundStyle(.orange)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        SecureField("API Key", text: draftBinding($apiKey), prompt: Text(apiKeyFieldPrompt))
+                        if provider == .aetherisCloud {
+                            Label("默认经 Cloudflare 官方中继调用；匿名试用无需 API Key。登录账户后自动使用账户会话，自填密钥不是必需项。", systemImage: "cloud.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            SecureField("API Key", text: draftBinding($apiKey), prompt: Text(apiKeyFieldPrompt))
+                        }
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: keyStatusError == nil ? (hasSavedAPIKey ? "key.fill" : "key") : "exclamationmark.triangle.fill")
                                 .font(.caption)
@@ -173,7 +180,9 @@ struct ModelSettingsView: View {
                                     .font(.caption)
                                     .foregroundStyle(keyStatusError == nil ? Color.secondary : Color.orange)
                                     .fixedSize(horizontal: false, vertical: true)
-                                Text("密钥只写入 macOS Keychain，不进入会话 JSON、日志或模型上下文。界面不会回显已保存的密钥。")
+                                Text(provider == .aetherisCloud
+                                     ? "账户令牌由独立加密会话存储管理；自填的上游 Key 如存在，仍只写入 macOS Keychain，不进入会话 JSON、日志或模型上下文。"
+                                     : "密钥只写入 macOS Keychain，不进入会话 JSON、日志或模型上下文。界面不会回显已保存的密钥。")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -409,6 +418,9 @@ struct ModelSettingsView: View {
     }
 
     private var keyStatusText: String {
+        if provider == .aetherisCloud {
+            return "云端中继优先使用账户会话；未登录时使用匿名试用。此处不要求填写上游 API Key。"
+        }
         if let keyStatusError { return "无法确认钥匙串状态：\(keyStatusError)" }
         if !apiKey.isEmpty { return "已输入新密钥；点击「保存」后写入 Keychain。" }
         if hasSavedAPIKey { return "已保存密钥，可直接测试连接；界面不会显示密钥内容。" }
@@ -599,7 +611,8 @@ struct ModelSettingsView: View {
     private func resolvedAPIKey(for profile: ModelProfile) async throws -> String {
         if profile.provider == .aetherisCloud {
             _ = try ConnectionPolicy.validateCloudModelBaseURL(profile.baseURL)
-            return try await CloudSessionCoordinator.shared.validAccessToken()
+            // 匿名试用不需要登录；有账户会话时携带，没有则返回空令牌。
+            return (try? await CloudSessionCoordinator.shared.validAccessToken()) ?? ""
         }
         if !apiKey.isEmpty { return apiKey }
         guard editingProfile != nil else { return "" }
@@ -618,8 +631,10 @@ struct ModelSettingsView: View {
         let revision = configurationRevision
         connection = .testing
         saveError = nil
+        var usedKey = enteredKey
         do {
             let storedKey = try await resolvedAPIKey(for: profile)
+            usedKey = storedKey
             try await ModelConnectionTester.testConnection(profile: profile, apiKey: storedKey)
             guard revision == configurationRevision else { return }
             connection = .success
@@ -629,7 +644,7 @@ struct ModelSettingsView: View {
             guard revision == configurationRevision else { return }
             connection = .failed(ModelErrorSanitizer.displayMessage(
                 for: error,
-                secrets: [enteredKey, try? agentStore.apiKey(for: profile)].compactMap { $0 }
+                secrets: [usedKey].compactMap { $0.isEmpty ? nil : $0 }
             ))
         }
     }
@@ -641,12 +656,14 @@ struct ModelSettingsView: View {
         isLoadingModels = true
         modelListError = nil
         modelListStatus = nil
+        var usedKey = enteredKey
         defer {
             if revision == configurationRevision { isLoadingModels = false }
         }
 
         do {
             let storedKey = try await resolvedAPIKey(for: profile)
+            usedKey = storedKey
             let ids = try await ModelConnectionTester.fetchModelIDs(profile: profile, apiKey: storedKey)
             guard revision == configurationRevision else { return }
             availableModelIDs = ids
@@ -658,7 +675,7 @@ struct ModelSettingsView: View {
             // must never erase a manually entered model ID.
             modelListError = ModelErrorSanitizer.displayMessage(
                 for: error,
-                secrets: [enteredKey, try? agentStore.apiKey(for: profile)].compactMap { $0 }
+                secrets: [usedKey].compactMap { $0.isEmpty ? nil : $0 }
             )
             isLoadingModels = false
         }

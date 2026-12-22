@@ -413,6 +413,8 @@ private final class InMemoryKeychain: AgentKeychainStoring {
 
     func read(for profileID: UUID) throws -> String? { values[profileID] }
 
+    func hasSecret(for profileID: UUID) throws -> Bool { values[profileID]?.isEmpty == false }
+
     func delete(for profileID: UUID) throws { values.removeValue(forKey: profileID) }
 }
 

@@ -102,6 +102,10 @@ final class MissionSandboxTests: XCTestCase {
         XCTAssertFalse(profile.contains("(subpath \"/Users\")"))
         XCTAssertFalse(profile.contains("(subpath \"/\" )"))
         XCTAssertTrue(profile.contains("(subpath \"/tmp/example-mission\")"))
+        // /bin/sh -> /private/var/select/sh -> /bin/bash；缺少该可读路径时
+        // 真实命令会打印 "Error opening /private/var/select/sh: Operation not permitted"。
+        XCTAssertTrue(profile.contains("(subpath \"/private/var/select\")"))
+        XCTAssertTrue(profile.contains("(literal \"/private/var/select/sh\")"))
 
         let home = "/Users/test-user"
         XCTAssertTrue(MissionSandboxProfile.isBroadUserRoot(home, home: home))

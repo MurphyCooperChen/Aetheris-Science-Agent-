@@ -192,6 +192,10 @@ final class ResearchProcessRunner: ResearchProcessRunning {
             "PYTHONUNBUFFERED": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
             "LC_ALL": "en_US.UTF-8",
+            // 明确告知脚本处于应用托管的非交互执行环境，不要自行打开
+            // Terminal/iTerm 或请求图形终端；日志由应用内任务面板收集。
+            "AETHERIS_MANAGED_EXECUTION": "1",
+            "TERM": "dumb",
         ]
         environment["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
         if let workingDirectory {

@@ -3,13 +3,16 @@ import SwiftUI
 struct AgentContextPacketView: View {
     let packet: AgentContextPacket
     var isPreflight = false
+    /// Optional because this view is also embedded outside a sheet.
+    var onClose: (() -> Void)? = nil
 
+    @Environment(\.dismiss) private var dismiss
     @State private var expandedBlockIDs: Set<String> = []
     @State private var showSystemRules = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
+            HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(isPreflight ? "发送前上下文" : "本次实际上下文")
                         .font(.system(size: 14, weight: .semibold))
@@ -21,7 +24,7 @@ struct AgentContextPacketView: View {
                         .foregroundStyle(CodexTheme.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 VStack(alignment: .trailing, spacing: 3) {
                     Text("\(packet.blocks.count) 块 · ≈\(packet.estimatedTokens) tokens")
                     Text(packet.truncated || packet.blocks.contains(where: \.truncated) ? "存在截断" : "未截断")
@@ -29,6 +32,22 @@ struct AgentContextPacketView: View {
                 }
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundStyle(CodexTheme.secondary)
+
+                Button {
+                    if let onClose { onClose() } else { dismiss() }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(CodexTheme.secondary)
+                .background(CodexTheme.faintFill, in: Circle())
+                .overlay { Circle().stroke(CodexTheme.border) }
+                .help("关闭")
+                .accessibilityLabel("关闭上下文")
+                .keyboardShortcut(.cancelAction)
             }
 
             ScrollView {

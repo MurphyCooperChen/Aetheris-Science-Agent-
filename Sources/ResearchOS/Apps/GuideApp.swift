@@ -49,6 +49,7 @@ struct GuideApp: View {
 
     private let shortcuts: [ShortcutItem] = [
         ShortcutItem(keys: "⌘ K", action: "打开聚焦式搜索，查找应用、项目、文献和数据", scope: "LabCrew"),
+        ShortcutItem(keys: "⌘ F", action: "全局搜索：对话、任务、论文、工作流、产物和文件", scope: "LabCrew"),
         ShortcutItem(keys: "⌘ 空格", action: "macOS 聚焦搜索；由系统接管，应用不占用", scope: "macOS"),
         ShortcutItem(keys: "⌘ ⌥ 空格", action: "从访达进行聚焦搜索；由系统接管", scope: "macOS"),
         ShortcutItem(keys: "⌘ ⌥ Space", action: "打开 Aetheris 启动台", scope: "LabCrew"),
@@ -81,9 +82,9 @@ struct GuideApp: View {
         ShortcutItem(keys: "⇧ ⌘ Z", action: "重做", scope: "编辑"),
         ShortcutItem(keys: "⌘ X / C / V", action: "剪切、拷贝、粘贴", scope: "编辑"),
         ShortcutItem(keys: "⌘ A", action: "全选当前文本或列表内容", scope: "编辑"),
-        ShortcutItem(keys: "⌘ F", action: "查找当前内容；当前版本请使用各应用搜索框，统一 ⌘F 聚焦尚未接入", scope: "暂未统一"),
-        ShortcutItem(keys: "⌘ P", action: "打印；当前版本尚未接入打印流程", scope: "暂未实现"),
-        ShortcutItem(keys: "Space", action: "访达快速查看是 macOS 系统能力；内部文件的快速预览尚未实现", scope: "暂未实现"),
+        ShortcutItem(keys: "⌘ F", action: "查找当前内容；请使用各应用自己的搜索框，统一搜索快捷键当前不可用", scope: "未统一"),
+        ShortcutItem(keys: "⌘ P", action: "打印当前内容；请使用系统 App 的打印功能", scope: "外部打开"),
+        ShortcutItem(keys: "Space", action: "在访达中使用快速查看；Aetheris 内的资料与任务文件可从侧栏“资料与文件”预览", scope: "文件预览"),
         ShortcutItem(keys: "⇧ ⌘ 3 / 4 / 5", action: "macOS 截屏、区域截屏与录屏", scope: "macOS"),
         ShortcutItem(keys: "⌃ ⌘ Q", action: "锁定 Mac；不会退出 Aetheris", scope: "macOS")
     ]

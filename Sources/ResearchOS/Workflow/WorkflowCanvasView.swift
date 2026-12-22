@@ -10,7 +10,8 @@ struct WorkflowCanvasView: View {
     @State private var backgroundDragMode: CanvasBackgroundDragMode?
     @State private var marquee: CGRect?
     @State private var selectedTab: WorkflowInspectorTab = .settings
-    @State private var isInspectorCollapsed = false
+    /// 未选中节点时只保留一行标题栏；选中后也不自动展开，减少首屏压迫感。
+    @State private var isInspectorCollapsed = true
     @State private var inspectorHeight: CGFloat = 232
     @State private var inspectorResizeStart: CGFloat?
     @State private var isSpacePressed = false
@@ -32,6 +33,20 @@ struct WorkflowCanvasView: View {
     @State private var nodeSearchText = ""
     @State private var isSearchVisible = false
     @State private var searchMatchIndex = 0
+    @State private var selectedHistoricalRunID: UUID?
+    @State private var historicalRun: WorkflowRun?
+    @State private var pendingRerun: WorkflowRerunPlan?
+    @State private var showingRerunConfirmation = false
+    @State private var previewFile: WorkflowPreviewFile?
+    @State private var runOperationError: String?
+    /// 自然语言生成步骤链。
+    @State private var showingStepComposer = false
+    @State private var stepPrompt = ""
+    @State private var isGeneratingSteps = false
+    @State private var stepGenerationMessage: String?
+    /// 从某一步下方"＋插入"发起时，记录该步以便自动串联；完成后清除。
+    @State private var insertAfterNodeID: UUID?
+    @State private var liveViewport: WorkflowViewport?
     @FocusState private var searchFieldFocused: Bool
     @Environment(\.labCrewReduceMotion) private var reduceMotion
     @FocusState private var canvasFocused: Bool
@@ -67,6 +82,15 @@ struct WorkflowCanvasView: View {
     let onRun: () -> Void
     let onRetry: () -> Void
     var onReferenceToChat: ((CanvasContextReference) -> Void)?
+    /// Optional host integration. Defaults keep preview inside the canvas and
+    /// use NSWorkspace for opening; CodexWorkspaceView need not be modified.
+    var onPreviewReference: ((URL) -> Void)?
+    var onOpenReference: ((URL) -> Void)?
+    var onResumeRun: ((UUID) throws -> Void)?
+    var onRerunPlan: ((WorkflowRerunPlan) -> Void)?
+    /// Host-owned stop confirmation. When nil the canvas stops directly, which
+    /// keeps isolated previews and tests usable.
+    var onRequestStop: ((InterruptImpact, @escaping () -> Void) -> Void)?
 
     init(
         workflow: ResearchWorkflow,
@@ -76,7 +100,12 @@ struct WorkflowCanvasView: View {
         onWorkflowChange: @escaping (ResearchWorkflow) -> Void,
         onRun: @escaping () -> Void,
         onRetry: @escaping () -> Void = {},
-        onReferenceToChat: ((CanvasContextReference) -> Void)? = nil
+        onReferenceToChat: ((CanvasContextReference) -> Void)? = nil,
+        onPreviewReference: ((URL) -> Void)? = nil,
+        onOpenReference: ((URL) -> Void)? = nil,
+        onResumeRun: ((UUID) throws -> Void)? = nil,
+        onRerunPlan: ((WorkflowRerunPlan) -> Void)? = nil,
+        onRequestStop: ((InterruptImpact, @escaping () -> Void) -> Void)? = nil
     ) {
         self.workflow = workflow
         self.store = store
@@ -90,6 +119,11 @@ struct WorkflowCanvasView: View {
         self.onRun = onRun
         self.onRetry = onRetry
         self.onReferenceToChat = onReferenceToChat
+        self.onPreviewReference = onPreviewReference
+        self.onOpenReference = onOpenReference
+        self.onResumeRun = onResumeRun
+        self.onRerunPlan = onRerunPlan
+        self.onRequestStop = onRequestStop
     }
 
     var body: some View {
@@ -98,6 +132,22 @@ struct WorkflowCanvasView: View {
             Divider().overlay(CodexTheme.border)
             VStack(spacing: 0) {
                 canvasArea
+                WorkflowRunDock(
+                    projection: displayedRunProjection,
+                    summaries: Array(store.snapshot.runSummaries.filter { $0.workflowID == workflow.id }.prefix(30)),
+                    isReadOnly: historicalRun != nil,
+                    canResume: historicalRun == nil ? currentRunCanResume : canResumeSelectedRun,
+                    showsCurrentResume: historicalRun == nil && currentRunShowsResume,
+                    showsCurrentLogs: historicalRun == nil && currentRunShowsResume,
+                    onSelectRun: selectHistoricalRun,
+                    onExitReplay: exitHistoricalReplay,
+                    onResume: resumeSelectedRun,
+                    onRun: onRun,
+                    onFocusNode: { nodeID in
+                        canvas.selectedNodeIDs = [nodeID]
+                        canvas.focusNode(nodeID, in: viewportSize)
+                    }
+                )
                 WorkflowNodeTray(definitions: paletteDefinitions) { definition in
                     addFromTray(definition)
                 }
@@ -126,6 +176,30 @@ struct WorkflowCanvasView: View {
         .sheet(item: $nodeContextPacket) { packet in
             AgentContextPacketView(packet: packet)
         }
+        .sheet(item: $previewFile) { file in
+            WorkflowRunFilePreviewSheet(file: file)
+        }
+        .alert("运行操作不可用", isPresented: Binding(
+            get: { runOperationError != nil },
+            set: { if !$0 { runOperationError = nil } }
+        )) {
+            Button("知道了", role: .cancel) { runOperationError = nil }
+        } message: {
+            Text(runOperationError ?? "未知错误")
+        }
+        .confirmationDialog(
+            "确认重跑影响范围？",
+            isPresented: $showingRerunConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button(pendingRerun?.scope == .nodeOnly ? "重跑此节点" : "重跑节点及下游") {
+                confirmRerun()
+            }
+            .disabled(execution?.isRunning == true)
+            Button("取消", role: .cancel) { pendingRerun = nil }
+        } message: {
+            Text(pendingRerun?.confirmationMessage(workflow: canvas.workflow) ?? "")
+        }
         .sheet(isPresented: $showingRunPanel) {
             WorkflowRunPanelView(
                 workflow: canvas.workflow,
@@ -135,8 +209,32 @@ struct WorkflowCanvasView: View {
                 onRun: onRun
             )
         }
+        .sheet(isPresented: $showingStepComposer) {
+            WorkflowStepComposerView(
+                prompt: $stepPrompt,
+                isGenerating: isGeneratingSteps,
+                message: stepGenerationMessage,
+                onGenerate: generateStepsFromPrompt,
+                onCancel: { showingStepComposer = false }
+            )
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .researchOSGenerateWorkflow)) { notification in
+            guard let prompt = notification.object as? String, !prompt.isEmpty else { return }
+            stepPrompt = prompt
+            showingStepComposer = true
+            generateStepsFromPrompt()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .researchOSAddWorkflowStep)) { notification in
+            if let kind = notification.object as? String,
+               canvas.addFlowStep(kind: kind) != nil {
+                canvas.flowLayout()
+                return
+            }
+            // 未指定类型或类型不可用时交给节点选择器，不静默失败。
+            showingStepComposer = true
+        }
         .onChange(of: workflow) { _, newValue in
-            guard newValue != canvas.workflow else { return }
+            guard !canvas.isReadOnly, newValue != canvas.workflow else { return }
             canvas.workflow = newValue
         }
         .onChange(of: execution?.pendingCheckpoint?.id) { _, _ in
@@ -154,7 +252,7 @@ struct WorkflowCanvasView: View {
             // Node movement is continuous local UI state. Publish the final
             // value from onEndDrag instead of copying the whole graph to the
             // parent on every pointer movement.
-            guard !canvas.isDraggingNodes else { return }
+            guard !canvas.isDraggingNodes, !canvas.isReadOnly else { return }
             onWorkflowChange(newValue)
         }
     }
@@ -168,16 +266,136 @@ struct WorkflowCanvasView: View {
         try? canvas.exportWorkflow(to: url)
     }
 
-    /// Resolves a file reference from the current run: execution artifacts
-    /// live under the support directory, report files live in the run folder.
-    private func resolveRunFile(_ ref: WorkflowFileRef) -> URL? {
+    /// Resolves a file reference without creating a run directory. Reused
+    /// outputs retain their originating run ID; legacy values fall back to the
+    /// run being displayed, never to a guessed absolute path.
+    private func resolveRunFile(_ ref: WorkflowFileRef, runID: UUID? = nil) -> URL? {
         if ref.relativePath.contains("/") {
             return execution?.executionArtifactURL(relativePath: ref.relativePath)
         }
-        guard let runID = execution?.run?.id,
-              let directory = try? store.runDirectory(for: runID) else { return nil }
-        let url = directory.appendingPathComponent(ref.fileName)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        guard let runID else { return nil }
+        let base = store.supportDirectory
+            .appendingPathComponent("Artifacts", isDirectory: true)
+            .appendingPathComponent(runID.uuidString, isDirectory: true)
+        let url = base.appendingPathComponent(ref.fileName).standardizedFileURL
+        guard url.deletingLastPathComponent() == base.standardizedFileURL,
+              FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+    }
+
+    private func artifactRunID(for nodeID: UUID) -> UUID? {
+        if let historicalRun {
+            return historicalRun.state(for: nodeID)?.outputOriginRunID ?? historicalRun.id
+        }
+        guard let run = execution?.run else { return nil }
+        return run.state(for: nodeID)?.outputOriginRunID ?? run.id
+    }
+
+    private var displayedRunProjection: WorkflowRunTimelineProjection? {
+        if let historicalRun { return WorkflowRunTimelineProjection.project(run: historicalRun) }
+        guard let run = execution?.run, run.workflowID == workflow.id else { return nil }
+        return WorkflowRunTimelineProjection.project(run: run)
+    }
+
+    private var canResumeSelectedRun: Bool {
+        guard let historicalRun, let execution, !execution.isRunning else { return false }
+        return WorkflowResumeAssessment.assess(run: historicalRun).canResume
+    }
+
+    private var currentRunShowsResume: Bool {
+        guard historicalRun == nil, let run = execution?.run, let execution, !execution.isRunning else { return false }
+        return run.status == .cancelled || run.status == .interrupted || run.status == .failed
+    }
+
+    private var currentRunCanResume: Bool {
+        guard let run = execution?.run, let execution, !execution.isRunning else { return false }
+        return WorkflowResumeAssessment.assess(run: run).canResume
+    }
+
+    private func selectHistoricalRun(_ id: UUID) {
+        do {
+            let run = try store.loadRun(id: id)
+            if historicalRun == nil {
+                liveViewport = canvas.currentViewport
+                canvas.isReadOnly = true
+                canvas.workflow = run.workflowSnapshot
+            }
+            selectedHistoricalRunID = id
+            historicalRun = run
+            canvas.selectedNodeIDs = []
+            canvas.selectedEdgeID = nil
+        } catch {
+            runOperationError = "无法读取历史运行：\(error.localizedDescription)"
+        }
+    }
+
+    private func exitHistoricalReplay() {
+        guard historicalRun != nil else { return }
+        historicalRun = nil
+        selectedHistoricalRunID = nil
+        canvas.isReadOnly = false
+        canvas.workflow = workflow
+        if let liveViewport {
+            canvas.scale = liveViewport.scale
+            canvas.offset = CGSize(width: liveViewport.offsetX, height: liveViewport.offsetY)
+        }
+        self.liveViewport = nil
+    }
+
+    private func resumeSelectedRun() {
+        let runID = historicalRun?.id ?? execution?.run?.id
+        guard let runID else { return }
+        do {
+            if let onResumeRun {
+                try onResumeRun(runID)
+            } else {
+                try execution?.resume(from: runID, runtime: nil)
+            }
+            if historicalRun != nil { exitHistoricalReplay() }
+        } catch {
+            runOperationError = error.localizedDescription
+        }
+    }
+
+    private func requestRerun(nodeID: UUID, downstream: Bool) {
+        guard historicalRun == nil, execution?.isRunning != true else { return }
+        guard let plan = WorkflowRerunPlan(
+            workflow: canvas.workflow,
+            targetNodeID: nodeID,
+            scope: downstream ? .downstream : .nodeOnly
+        ) else { return }
+        pendingRerun = plan
+        showingRerunConfirmation = true
+    }
+
+    private func confirmRerun() {
+        guard let plan = pendingRerun else { return }
+        pendingRerun = nil
+        if let onRerunPlan {
+            onRerunPlan(plan)
+        } else {
+            execution?.retry(plan: plan, workflow: canvas.workflow, runtime: nil)
+        }
+    }
+
+    private func previewArtifact(_ artifact: WorkflowRunArtifactProjection) {
+        guard let url = resolveRunFile(artifact.file, runID: artifactRunID(for: artifact.nodeID)) else {
+            runOperationError = "主产物文件缺失或已移动；请重新运行生成它的节点。"
+            return
+        }
+        if let onPreviewReference {
+            onPreviewReference(url)
+        } else {
+            previewFile = WorkflowPreviewFile(url: url, root: store.supportDirectory)
+        }
+    }
+
+    private func openArtifact(_ artifact: WorkflowRunArtifactProjection) {
+        guard let url = resolveRunFile(artifact.file, runID: artifactRunID(for: artifact.nodeID)) else {
+            runOperationError = "文件不存在，无法打开。"
+            return
+        }
+        if let onOpenReference { onOpenReference(url) } else { NSWorkspace.shared.open(url) }
     }
 
     /// Appends a node's report to the workflow's project notes (user-
@@ -269,7 +487,7 @@ struct WorkflowCanvasView: View {
             for (_, value) in state.outputs {
                 guard case .fileRefs(let files) = value.payload else { continue }
                 for file in files {
-                    guard let url = resolveRunFile(file) else {
+                    guard let url = resolveRunFile(file, runID: state.outputOriginRunID ?? run.id) else {
                         failures.append("\(file.fileName): 文件已不可用")
                         continue
                     }
@@ -334,23 +552,6 @@ struct WorkflowCanvasView: View {
             .disabled(canvas.selectedNodeIDs.count < 3)
     }
 
-    private var layoutMenu: some View {
-        Menu {
-            layoutMenuContents
-        } label: {
-            Image(systemName: "square.3.layers.3d")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(CodexTheme.secondary)
-                .frame(width: 27, height: 27)
-                .contentShape(Rectangle())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help("自动布局、对齐与等距")
-        .accessibilityLabel("布局与对齐")
-    }
-
     private var canvasToolbar: some View {
         ViewThatFits(in: .horizontal) {
             canvasToolbar(compact: false)
@@ -363,6 +564,12 @@ struct WorkflowCanvasView: View {
 
     private func canvasToolbar(compact: Bool) -> some View {
         HStack(spacing: compact ? 7 : 9) {
+            if historicalRun != nil {
+                Label("历史回放只读", systemImage: "clock.arrow.circlepath")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(CodexTheme.orange)
+                    .fixedSize()
+            }
             Text(canvas.workflow.name)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(CodexTheme.text)
@@ -408,31 +615,44 @@ struct WorkflowCanvasView: View {
                 .accessibilityLabel("画布编辑操作")
             } else {
                 HStack(spacing: 2) {
-                    toolButton("plus", help: "添加节点") { showingNodeLibrary = true }
-                    toolButton("square.on.square", help: "复制选中节点") { canvas.duplicateSelection() }
-                        .disabled(canvas.selectedNodeIDs.isEmpty)
-                    toolButton("trash", help: "删除选中") { canvas.deleteSelection() }
-                        .disabled(canvas.selectedNodeIDs.isEmpty && canvas.selectedEdgeID == nil)
+                    toolButton("plus", help: "添加步骤") { showingNodeLibrary = true }
+                    toolButton("sparkles", help: "用一句话生成步骤链") { showingStepComposer = true }
                     toolButton("arrow.uturn.backward", help: "撤销") { canvas.undo() }
                     toolButton("arrow.uturn.forward", help: "重做") { canvas.redo() }
-                    toolButton("note.text", help: "添加注释") {
-                        canvas.addAnnotation(text: "双击编辑注释", at: CGPoint(x: 80, y: 30))
-                    }
-                    toolButton("rectangle.3.group", help: "将选中节点编组") {
-                        canvas.addGroup(title: "节点分组", nodeIDs: Array(canvas.selectedNodeIDs))
-                    }
-                    .disabled(canvas.selectedNodeIDs.isEmpty)
-                    layoutMenu
-                    toolButton("magnifyingglass", help: "搜索节点（⌘F）") {
+                    toolButton("trash", help: "删除选中") { canvas.deleteSelection() }
+                        .disabled(canvas.selectedNodeIDs.isEmpty && canvas.selectedEdgeID == nil)
+                    toolButton("magnifyingglass", help: "搜索节点（⌘⇧F）") {
                         isSearchVisible = true
                         searchFieldFocused = true
                     }
-                    toolButton("scope", help: "聚焦选中节点") {
-                        if let id = canvas.selectedNodeIDs.first {
-                            canvas.focusNode(id, in: viewportSize)
+                    Menu {
+                        Button("复制选中步骤") { canvas.duplicateSelection() }
+                            .disabled(canvas.selectedNodeIDs.isEmpty)
+                        Button("添加注释") {
+                            canvas.addAnnotation(text: "双击编辑注释", at: CGPoint(x: 80, y: 30))
                         }
+                        Button("将选中步骤编组") {
+                            canvas.addGroup(title: "节点分组", nodeIDs: Array(canvas.selectedNodeIDs))
+                        }
+                        .disabled(canvas.selectedNodeIDs.isEmpty)
+                        Button("纵向整理为步骤流") { canvas.flowLayout() }
+                        layoutMenuContents
+                        Button("聚焦选中步骤") {
+                            if let id = canvas.selectedNodeIDs.first {
+                                canvas.focusNode(id, in: viewportSize)
+                            }
+                        }
+                        .disabled(canvas.selectedNodeIDs.isEmpty)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 11, weight: .medium))
+                            .frame(width: 27, height: 27)
+                            .contentShape(Rectangle())
                     }
-                    .disabled(canvas.selectedNodeIDs.isEmpty)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("更多画布操作")
                 }
                 .padding(3)
                 .background(CodexTheme.raised, in: RoundedRectangle(cornerRadius: 7))
@@ -460,18 +680,44 @@ struct WorkflowCanvasView: View {
                     canvas.fitToContent(in: viewportSize)
                 }
             }
-            if execution?.isRunning == true {
+            if historicalRun != nil {
+                CodexButton(title: "退出回放", systemImage: "xmark.circle", compact: true) {
+                    exitHistoricalReplay()
+                }
+            } else if execution?.isRunning == true {
                 CodexButton(title: "停止", systemImage: "stop.fill", compact: true) {
-                    execution?.cancel()
+                    requestStop()
                 }
             } else {
                 if execution?.run?.status == .failed || execution?.run?.status == .cancelled {
                     CodexButton(title: "重跑失败节点", systemImage: "arrow.clockwise", compact: true, action: onRetry)
                 }
                 CodexButton(title: "运行", systemImage: "play.fill", style: .primary, compact: true, action: openRunPanel)
+                    .contextMenu {
+                        Button("运行前检查并修改参数…", action: openRunSettings)
+                    }
+                    .help("无阻断问题时直接运行；右键可先检查并修改参数")
             }
         }
         .lineLimit(1)
+    }
+
+    private func requestStop() {
+        guard let run = execution?.run else {
+            execution?.cancel()
+            return
+        }
+        let canResume = execution?.canResume(run) ?? false
+        let impact = InterruptImpact.from(
+            run: run,
+            workflow: workflow,
+            canResume: canResume
+        )
+        if let onRequestStop {
+            onRequestStop(impact) { execution?.cancel() }
+        } else {
+            execution?.cancel()
+        }
     }
 
     private func toolButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
@@ -545,7 +791,7 @@ struct WorkflowCanvasView: View {
             .foregroundStyle(CodexTheme.secondary)
             .padding(.horizontal, 9)
             .frame(height: 30)
-            .background(CodexTheme.raised, in: RoundedRectangle(cornerRadius: 8))
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
             .overlay { RoundedRectangle(cornerRadius: 8).stroke(CodexTheme.strongBorder) }
             .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
             .onAppear { searchFieldFocused = true }
@@ -577,6 +823,96 @@ struct WorkflowCanvasView: View {
         searchFieldFocused = false
     }
 
+    /// 空白画布的第一步：不讲节点/端口，只给三个真实起点。
+    private var emptyCanvasGuide: some View {
+        HStack {
+            Spacer()
+            VStack(spacing: 14) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.system(size: 30, weight: .ultraLight))
+                    .foregroundStyle(CodexTheme.tertiary)
+                Text("把研究思路变成几步")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(CodexTheme.text)
+                Text("每一步只做一件事；添加后会自动按顺序连接，随时可以运行。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(CodexTheme.secondary)
+                Button {
+                    showingStepComposer = true
+                } label: {
+                    Label("用一句话描述你的研究，自动生成步骤", systemImage: "sparkles")
+                        .font(.system(size: 11, weight: .medium))
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(CodexTheme.text, in: Capsule())
+                        .foregroundStyle(CodexTheme.background)
+                }
+                .buttonStyle(.plain)
+                HStack(spacing: 9) {
+                    emptyStartButton(
+                        title: "读文献并综述",
+                        subtitle: "PDF → 分析 → 报告",
+                        symbol: "doc.richtext"
+                    ) {
+                        seedSteps(["project_input", "read_papers", "agent_analysis", "report_output"])
+                    }
+                    emptyStartButton(
+                        title: "检查实验数据",
+                        subtitle: "数据集 → 质量检查 → 报告",
+                        symbol: "tablecells"
+                    ) {
+                        seedSteps(["project_input", "read_dataset", "report_output"])
+                    }
+                    emptyStartButton(
+                        title: "自己加一步",
+                        subtitle: "从一个节点开始",
+                        symbol: "plus.circle"
+                    ) {
+                        showingNodeLibrary = true
+                    }
+                }
+            }
+            .padding(26)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14).stroke(CodexTheme.border)
+            }
+            .frame(maxWidth: 620)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(true)
+    }
+
+    private func emptyStartButton(title: String, subtitle: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 5) {
+                Label(title, systemImage: symbol)
+                    .font(.system(size: 11, weight: .medium))
+                Text(subtitle)
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(CodexTheme.tertiary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(11)
+            .background(CodexTheme.subtleFill, in: RoundedRectangle(cornerRadius: 8))
+            .overlay { RoundedRectangle(cornerRadius: 8).stroke(CodexTheme.border) }
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 空态一键铺出一条顺序步骤链；连线仍由类型校验决定，不合法的组合保持未连接。
+    private func seedSteps(_ kinds: [String]) {
+        for kind in kinds {
+            canvas.addFlowStep(kind: kind)
+        }
+        canvas.flowLayout()
+        DispatchQueue.main.async {
+            canvas.fitToContent(in: viewportSize)
+        }
+        canvasFocused = true
+    }
+
     private var canvasArea: some View {
         GeometryReader { proxy in
             let cullRect = WorkflowCanvasGeometry.viewportRect(
@@ -599,6 +935,7 @@ struct WorkflowCanvasView: View {
                     .gesture(backgroundDragGesture)
 
                 CanvasRightClickCapture { point in
+                    insertAfterNodeID = nil
                     quickAdd = .point(point)
                 }
 
@@ -646,6 +983,11 @@ struct WorkflowCanvasView: View {
                     .padding(14)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
 
+                if canvas.workflow.nodes.isEmpty && historicalRun == nil {
+                    emptyCanvasGuide
+                        .padding(.bottom, 24)
+                }
+
                 HStack(spacing: 10) {
                     Button("−") { canvas.zoomButton(factor: 0.9, anchor: centerAnchor) }
                         .buttonStyle(.plain)
@@ -661,37 +1003,40 @@ struct WorkflowCanvasView: View {
                 .foregroundStyle(CodexTheme.secondary)
                 .padding(.horizontal, 10)
                 .frame(height: 29)
-                .background(CodexTheme.raised.opacity(0.96), in: RoundedRectangle(cornerRadius: 7))
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 7))
                 .overlay { RoundedRectangle(cornerRadius: 7).stroke(CodexTheme.border) }
                 .padding(14)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    if let issue = canvas.lastIssue {
-                        Text(issue.message)
-                    }
-                    ForEach(Array((execution?.validationIssues ?? []).prefix(3))) { issue in
-                        Button {
-                            if let nodeID = issue.nodeID {
-                                canvas.select(nodeID: nodeID)
-                                canvas.fitToContent(in: proxy.size)
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                Text(issue.message).lineLimit(2)
-                            }
+                // Only mount the toast when there is an actual message; an
+                // empty VStack would still paint its background as an orphan pill.
+                if canvas.lastIssue != nil || !(execution?.validationIssues ?? []).isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let issue = canvas.lastIssue {
+                            Text(issue.message)
                         }
-                        .buttonStyle(.plain)
+                        ForEach(Array((execution?.validationIssues ?? []).prefix(3))) { issue in
+                            Button {
+                                if let nodeID = issue.nodeID {
+                                    canvas.select(nodeID: nodeID)
+                                    canvas.fitToContent(in: proxy.size)
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                    Text(issue.message).lineLimit(2)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(CodexTheme.orange)
+                    .padding(9)
+                    .background(CodexTheme.raised, in: RoundedRectangle(cornerRadius: 7))
+                    .padding(.bottom, 52)
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: 430, alignment: .leading)
                 }
-                .font(.system(size: 10.5))
-                .foregroundStyle(CodexTheme.orange)
-                .padding(9)
-                .background(CodexTheme.raised, in: RoundedRectangle(cornerRadius: 7))
-                .padding(.bottom, 52)
-                .padding(.horizontal, 14)
-                .frame(maxWidth: 430, alignment: .leading)
-                .allowsHitTesting(canvas.lastIssue != nil || !(execution?.validationIssues ?? []).isEmpty)
 
             WorkflowScrollWheelCapture { translation in
                 canvas.pan(by: translation)
@@ -766,7 +1111,10 @@ struct WorkflowCanvasView: View {
                 return .handled
             }
             .onKeyPress(keys: ["f"]) { press in
-                guard press.modifiers.contains(.command), press.phase == .down else { return .ignored }
+                // ⌘F 保留给应用级全局搜索；画布内节点搜索使用 ⌘⇧F，
+                // 并让出 ⌘F（返回 ignored）使菜单快捷键仍可触发。
+                guard press.modifiers.contains(.command), press.modifiers.contains(.shift),
+                      press.phase == .down else { return .ignored }
                 isSearchVisible = true
                 searchFieldFocused = true
                 return .handled
@@ -849,6 +1197,7 @@ struct WorkflowCanvasView: View {
         let size = viewportSize
         let screenPoint = CGPoint(x: size.width / 2, y: size.height / 2)
         canvas.addNode(kind: definition.kind, atScreenPoint: screenPoint, viewport: canvas.currentViewport)
+        if isInspectorCollapsed { setInspectorCollapsed(false) }
         canvasFocused = true
     }
 
@@ -857,7 +1206,14 @@ struct WorkflowCanvasView: View {
         quickAdd = nil
         switch request {
         case .point(let point):
-            canvas.addNode(kind: definition.kind, atScreenPoint: point, viewport: canvas.currentViewport)
+            let newID = canvas.addNode(kind: definition.kind, atScreenPoint: point, viewport: canvas.currentViewport)
+            if let insertAfterNodeID, let newID,
+               let source = canvas.workflow.node(insertAfterNodeID),
+               let target = canvas.workflow.node(newID) {
+                connectBestEffort(from: source, to: target)
+                canvas.flowLayout()
+            }
+            insertAfterNodeID = nil
         case .edge(let edgeID, _):
             canvas.insertNode(kind: definition.kind, onEdge: edgeID)
         case .connection(let sourceNodeID, let sourcePortID, let point):
@@ -877,11 +1233,92 @@ struct WorkflowCanvasView: View {
         canvasFocused = true
     }
 
+    /// 从某一步下方插入时的便捷连线：复用与自动串联相同的保守端口规则。
+    private func connectBestEffort(from source: WorkflowNode, to target: WorkflowNode) {
+        let blocked: Set<String> = ["instruction", "when", "query", "smiles", "prompt", "value"]
+        let semantic: [String: String] = [
+            "text": "documents", "report": "documents", "quality": "report",
+            "table": "tables", "files": "attachments", "papers": "paper_refs"
+        ]
+        for output in source.outputs {
+            for input in target.inputs where !blocked.contains(input.id) {
+                let exact = output.id == input.id
+                guard exact || semantic[output.id] == input.id else { continue }
+                if canvas.connect(
+                    sourceNodeID: source.id, sourcePortID: output.id,
+                    targetNodeID: target.id, targetPortID: input.id
+                ) { return }
+            }
+        }
+    }
+
     private func openRunPanel() {
+        guard execution?.isRunning != true else { return }
+        let issues = execution?.validate(canvas.workflow) ?? []
+        // 顺畅路径：没有阻断问题时不再经过"参数确认页"，直接运行。
+        // 需要改参数的用户仍可从"运行"按钮长按/菜单进入高级设置。
+        if issues.isEmpty {
+            onRun()
+            return
+        }
+        runPanelIssues = issues
+        runPanelModelSummary = modelSummary()
+        showingRunPanel = true
+    }
+
+    private func openRunSettings() {
         guard execution?.isRunning != true else { return }
         runPanelIssues = execution?.validate(canvas.workflow) ?? []
         runPanelModelSummary = modelSummary()
         showingRunPanel = true
+    }
+
+    /// 自然语言 → 步骤链。模型成功时用模型结果，失败/无模型时本地规划兜底。
+    private func generateStepsFromPrompt() {
+        let request = stepPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !request.isEmpty, !isGeneratingSteps else { return }
+        isGeneratingSteps = true
+        stepGenerationMessage = nil
+
+        let router = ModelRouter(
+            profiles: execution?.modelProfiles ?? [],
+            preferredProfileID: nil,
+            routingPolicy: workspaceStore.settings.modelRoutingPolicy
+        )
+        Task { @MainActor in
+            var steps: [WorkflowStepPlanner.Step]?
+            do {
+                steps = try await WorkflowStepPlanner.modelPlan(for: request, router: router)
+            } catch {
+                steps = nil
+            }
+            if steps == nil || steps?.isEmpty == true {
+                steps = WorkflowStepPlanner.localPlan(for: request)
+                stepGenerationMessage = "当前没有可用模型或模型未返回有效 JSON，已按关键词生成可编辑步骤。"
+            }
+            guard let steps, !steps.isEmpty else {
+                isGeneratingSteps = false
+                stepGenerationMessage = "没有识别出可执行步骤，请再具体一点，例如“检索并综述近三年钙钛矿稳定性文献”。"
+                return
+            }
+            // 追加到现有流程末尾；空画布时就是一条新链。
+            for step in steps {
+                guard let nodeID = canvas.addFlowStep(kind: step.kind),
+                      let index = canvas.workflow.nodes.firstIndex(where: { $0.id == nodeID }) else { continue }
+                canvas.workflow.nodes[index].title = step.title
+                canvas.workflow.nodes[index].stepNote = step.note.isEmpty ? nil : step.note
+                if step.kind == "agent_analysis", !step.note.isEmpty {
+                    canvas.workflow.nodes[index].parameters["instruction"] = .string(step.note)
+                }
+            }
+            canvas.flowLayout()
+            isGeneratingSteps = false
+            showingStepComposer = false
+            stepPrompt = ""
+            DispatchQueue.main.async {
+                canvas.fitToContent(in: viewportSize)
+            }
+        }
     }
 
     private func modelSummary() -> String {
@@ -1012,32 +1449,107 @@ struct WorkflowCanvasView: View {
         let maxX = (nodes.map { $0.x + $0.width }.max() ?? 220) + 18
         let maxY = (nodes.map(\.y).max() ?? 150) + 190
         return VStack(alignment: .leading, spacing: 0) {
-            Text(group.title)
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(CodexTheme.tertiary)
-                .padding(.horizontal, 9)
-                .padding(.top, 7)
+            HStack(spacing: 6) {
+                Text(group.title)
+                if group.executionBoundary == .serial {
+                    Label("串行边界", systemImage: "arrow.down.to.line")
+                        .font(.system(size: 8))
+                }
+                Spacer()
+                Menu {
+                    ForEach(WorkflowGroupBoundary.allCases) { boundary in
+                        Button(boundary.displayName) {
+                            canvas.setGroupBoundary(id: group.id, boundary: boundary)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 8.5))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("设置组内执行边界；不改变数据连线")
+            }
+            .font(.system(size: 9.5, weight: .medium))
+            .foregroundStyle(CodexTheme.tertiary)
+            .padding(.horizontal, 9)
+            .padding(.top, 7)
             Spacer()
         }
         .frame(width: CGFloat(maxX - minX) * canvas.scale, height: CGFloat(maxY - minY) * canvas.scale, alignment: .topLeading)
         .background(CodexTheme.faintFill, in: RoundedRectangle(cornerRadius: 10))
         .overlay { RoundedRectangle(cornerRadius: 10).stroke(CodexTheme.border, style: StrokeStyle(lineWidth: 1, dash: [5, 4])) }
         .offset(x: minX * canvas.scale + canvas.offset.width, y: minY * canvas.scale + canvas.offset.height)
-        .allowsHitTesting(false)
     }
 
     private func annotationView(_ annotation: WorkflowAnnotation) -> some View {
-        Text(annotation.text)
-            .font(.system(size: 10))
-            .foregroundStyle(CodexTheme.tertiary)
-            .padding(8)
-            .frame(width: CGFloat(annotation.width), alignment: .leading)
-            .background(CodexTheme.pressedFill, in: RoundedRectangle(cornerRadius: 6))
-            .offset(
-                x: CGFloat(annotation.x) * canvas.scale + canvas.offset.width,
-                y: CGFloat(annotation.y) * canvas.scale + canvas.offset.height
-            )
-            .scaleEffect(canvas.scale, anchor: .topLeading)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: annotation.isExecutionConstraint ? "checkmark.shield.fill" : "note.text")
+                    .font(.system(size: 8))
+                Text(annotation.isExecutionConstraint ? "执行约束" : "普通注释")
+                    .font(.system(size: 8, weight: .medium))
+                Spacer()
+                Menu {
+                    Button(annotation.isExecutionConstraint ? "停用执行约束" : "启用为执行约束") {
+                        canvas.setAnnotationConstraint(
+                            id: annotation.id,
+                            enabled: !annotation.isExecutionConstraint,
+                            targetNodeIDs: canvas.selectedNodeIDs
+                        )
+                    }
+                    if !canvas.selectedNodeIDs.isEmpty {
+                        Button("关联当前选中的 \(canvas.selectedNodeIDs.count) 个节点") {
+                            canvas.setAnnotationConstraint(id: annotation.id, enabled: true, targetNodeIDs: canvas.selectedNodeIDs)
+                        }
+                    }
+                    if !canvas.workflow.groups.isEmpty {
+                        Menu("关联分组") {
+                            ForEach(canvas.workflow.groups) { group in
+                                Button(group.title) {
+                                    var targets = Set(annotation.targetGroupIDs)
+                                    targets.insert(group.id)
+                                    canvas.setAnnotationConstraint(id: annotation.id, enabled: true, targetGroupIDs: targets)
+                                }
+                            }
+                        }
+                    }
+                    if annotation.isExecutionConstraint {
+                        Button("解除全部关联") {
+                            canvas.setAnnotationConstraint(id: annotation.id, enabled: true, targetNodeIDs: [], targetGroupIDs: [])
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 9))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            Text(annotation.text)
+                .font(.system(size: 10))
+                .foregroundStyle(annotation.isExecutionConstraint ? CodexTheme.secondary : CodexTheme.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            if annotation.isExecutionConstraint {
+                let count = annotation.targetNodeIDs.count + annotation.targetGroupIDs.count
+                Text(count == 0 ? "尚未关联节点，不影响执行" : "关联 \(annotation.targetNodeIDs.count) 节点 · \(annotation.targetGroupIDs.count) 分组")
+                    .font(.system(size: 8))
+                    .foregroundStyle(count == 0 ? CodexTheme.orange : CodexTheme.green)
+            }
+        }
+        .padding(8)
+        .frame(width: CGFloat(annotation.width), alignment: .leading)
+        .background(annotation.isExecutionConstraint ? CodexTheme.orange.opacity(0.08) : CodexTheme.pressedFill, in: RoundedRectangle(cornerRadius: 6))
+        .overlay {
+            if annotation.isExecutionConstraint {
+                RoundedRectangle(cornerRadius: 6).stroke(CodexTheme.orange.opacity(0.35))
+            }
+        }
+        .offset(
+            x: CGFloat(annotation.x) * canvas.scale + canvas.offset.width,
+            y: CGFloat(annotation.y) * canvas.scale + canvas.offset.height
+        )
+        .scaleEffect(canvas.scale, anchor: .topLeading)
     }
 
     /// Nodes in paint order: the selected cards and the connection source are
@@ -1058,28 +1570,46 @@ struct WorkflowCanvasView: View {
     }
 
     private func nodeView(_ node: WorkflowNode) -> some View {
-        let definition = canvas.definition(for: node)
-        let state = execution?.run?.state(for: node.id)
+        let displayedNode = historicalRun?.workflowSnapshot.node(node.id) ?? node
+        let definition = canvas.definition(for: displayedNode)
+        let state = historicalRun?.state(for: node.id) ?? execution?.run?.state(for: node.id)
         let selected = canvas.selectedNodeIDs.contains(node.id)
         return WorkflowNodeCard(
-            node: node,
+            node: displayedNode,
             definition: definition,
             state: state,
             selected: selected,
             scale: canvas.scale,
+            isReadOnly: historicalRun != nil,
+            onRerun: { downstream in requestRerun(nodeID: node.id, downstream: downstream) },
+            onRetry: { requestRerun(nodeID: node.id, downstream: true) },
+            onPreviewArtifact: { previewArtifact($0) },
+            onOpenArtifact: { openArtifact($0) },
+            artifactAvailable: { artifact in
+                resolveRunFile(artifact.file, runID: artifactRunID(for: artifact.nodeID)) != nil
+            },
             onSelect: { additive in canvas.select(nodeID: node.id, additive: additive) },
-            onBeginDrag: { canvas.beginNodeMovement() },
-            onDrag: { translation in canvas.moveNodesAbsolute(translation: translation) },
+            onBeginDrag: { guard historicalRun == nil else { return }; canvas.beginNodeMovement() },
+            onDrag: { translation in guard historicalRun == nil else { return }; canvas.moveNodesAbsolute(translation: translation) },
             onEndDrag: {
+                guard historicalRun == nil else { return }
                 canvas.endNodeMovement()
                 onWorkflowChange(canvas.workflow)
             },
             onToggleCollapsed: {
+                guard historicalRun == nil else { return }
                 canvas.checkpoint()
                 canvas.updateSelectedNode { $0.isCollapsed.toggle() }
                 canvas.endNodeMovement()
             },
+            onInsertAfter: {
+                guard historicalRun == nil else { return }
+                canvas.select(nodeID: node.id)
+                quickAdd = .point(CGPoint(x: node.x, y: node.y + 120))
+                insertAfterNodeID = node.id
+            },
             onBeginConnection: { portID, point in
+                guard historicalRun == nil else { return }
                 canvas.beginConnection(sourceNodeID: node.id, sourcePortID: portID)
                 connectionDragStart = point
                 updateDraft(at: point)
@@ -1108,7 +1638,10 @@ struct WorkflowCanvasView: View {
                 }
                 connectionDragStart = nil
             },
-            onCompleteConnection: { portID in canvas.completeConnection(targetNodeID: node.id, targetPortID: portID) },
+            onCompleteConnection: { portID in
+                guard historicalRun == nil else { return }
+                canvas.completeConnection(targetNodeID: node.id, targetPortID: portID)
+            },
             portScreenPoint: { portID, isOutput in
                 guard let port = (isOutput ? node.outputs : node.inputs).first(where: { $0.id == portID }) else { return .zero }
                 return portPoint(node: node, port: port, isOutput: isOutput)
@@ -1481,6 +2014,7 @@ struct WorkflowCanvasView: View {
             node: Binding(
                 get: { canvas.workflow.nodes.first { $0.id == node.id } ?? node },
                 set: { newValue in
+                    guard historicalRun == nil else { return }
                     guard let index = canvas.workflow.nodes.firstIndex(where: { $0.id == node.id }) else { return }
                     canvas.checkpoint()
                     canvas.workflow.nodes[index] = newValue
@@ -1488,13 +2022,15 @@ struct WorkflowCanvasView: View {
                 }
             ),
             definition: canvas.definition(for: node),
-            runState: execution?.run?.state(for: node.id),
-            executionRecords: execution?.executionRecords.filter { $0.nodeID == node.id } ?? [],
+            runState: historicalRun?.state(for: node.id) ?? execution?.run?.state(for: node.id),
+            executionRecords: historicalRun == nil ? (execution?.executionRecords.filter { $0.nodeID == node.id } ?? []) : [],
             executionArtifactURL: { [weak execution] path in execution?.executionArtifactURL(relativePath: path) },
             validationIssues: execution?.validationIssues.filter { $0.nodeID == node.id } ?? [],
             selectedTab: $selectedTab,
             modelProfiles: execution?.modelProfiles ?? [],
-            resolveFile: { ref in resolveRunFile(ref) },
+            resolveFile: { ref in
+                resolveRunFile(ref, runID: artifactRunID(for: node.id))
+            },
             workflow: canvas.workflow,
             onConnectInput: { portID, sourceNodeID, sourcePortID in
                 canvas.connect(
@@ -1506,7 +2042,10 @@ struct WorkflowCanvasView: View {
             },
             onDisconnectInput: { portID in canvas.disconnectInput(nodeID: node.id, portID: portID) },
             onSaveToNotes: { title, content in saveReportToNotes(title: title, content: content) },
-            runID: execution?.run?.id,
+            runID: historicalRun?.id ?? execution?.run?.id,
+            isReadOnly: historicalRun != nil,
+            onRerunNode: { requestRerun(nodeID: node.id, downstream: false) },
+            onRerunDownstream: { requestRerun(nodeID: node.id, downstream: true) },
             onReferenceToChat: onReferenceToChat,
             onOpenCheckpoint: { request in
                 presentedCheckpoint = request
@@ -1643,11 +2182,19 @@ private struct WorkflowNodeCard: View {
     let state: WorkflowNodeRunState?
     let selected: Bool
     let scale: Double
+    var isReadOnly: Bool = false
+    var onRerun: ((Bool) -> Void)?
+    var onRetry: (() -> Void)?
+    var onPreviewArtifact: ((WorkflowRunArtifactProjection) -> Void)?
+    var onOpenArtifact: ((WorkflowRunArtifactProjection) -> Void)?
+    var artifactAvailable: ((WorkflowRunArtifactProjection) -> Bool)?
     let onSelect: (Bool) -> Void
     let onBeginDrag: () -> Void
     let onDrag: (CGSize) -> Void
     let onEndDrag: () -> Void
     let onToggleCollapsed: () -> Void
+    /// 在这一步之后插入新步骤（简化流程的常驻入口，不必悬停连线）。
+    var onInsertAfter: (() -> Void)? = nil
     let onBeginConnection: (String, CGPoint) -> Void
     let onUpdateConnection: (CGPoint) -> Void
     let onEndConnection: (CGPoint) -> Void
@@ -1694,6 +2241,14 @@ private struct WorkflowNodeCard: View {
             .background(cardHeaderFill)
 
             if !node.isCollapsed {
+                Text(node.stepNote?.isEmpty == false
+                     ? node.stepNote!
+                     : WorkflowStepPlanner.defaultNote(for: node.kind))
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(CodexTheme.tertiary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .frame(height: WorkflowCanvasLayout.stepNoteHeight, alignment: .leading)
                 VStack(spacing: 0) {
                     ForEach(node.inputs) { input in
                         portRow(input, isOutput: false)
@@ -1703,15 +2258,55 @@ private struct WorkflowNodeCard: View {
                     }
                 }
                 .padding(.vertical, 5)
+            } else {
+                // 折叠态是"一步"而不是端口图：显示这一步做什么。
+                Text(node.stepNote?.isEmpty == false
+                     ? node.stepNote!
+                     : WorkflowStepPlanner.defaultNote(for: node.kind))
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(CodexTheme.tertiary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .frame(height: WorkflowCanvasLayout.stepNoteHeight, alignment: .leading)
             }
 
             if let state {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     if !state.detail.isEmpty {
                         Text(state.detail)
                             .font(.system(size: 8.5))
                             .foregroundStyle(CodexTheme.tertiary)
                             .lineLimit(1)
+                    }
+                    if let output = WorkflowRunTimelineProjection.primaryOutput(in: state.outputs) {
+                        Text("输出 · \(output.value.summary)")
+                            .font(.system(size: 8.5))
+                            .foregroundStyle(CodexTheme.secondary)
+                            .lineLimit(1)
+                            .help(output.value.summary)
+                    }
+                    if let artifact = WorkflowRunTimelineProjection.primaryArtifact(nodeID: node.id, outputs: state.outputs),
+                       artifactAvailable?(artifact) == true {
+                        Button {
+                            if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
+                                onPreviewArtifact?(artifact)
+                            } else {
+                                onOpenArtifact?(artifact)
+                            }
+                        } label: {
+                            Label(artifact.file.fileName, systemImage: "doc.text")
+                                .font(.system(size: 8.5))
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(CodexTheme.accent)
+                        .help("⌥点击预览；普通点击用默认 App 打开")
+                    }
+                    if !isReadOnly && state.status == .failed {
+                        Button("重试失败节点及下游") { onRetry?() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 8.5, weight: .medium))
+                            .foregroundStyle(CodexTheme.orange)
                     }
                     if state.status == .running {
                         TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -1747,6 +2342,21 @@ private struct WorkflowNodeCard: View {
                 .padding(.horizontal, 10)
                 .padding(.bottom, 7)
             }
+
+            if node.isCollapsed && !isReadOnly, let onInsertAfter {
+                Button {
+                    onInsertAfter()
+                } label: {
+                    Label("在下方插入一步", systemImage: "plus")
+                        .font(.system(size: 8))
+                        .foregroundStyle(CodexTheme.tertiary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("添加并自动连接到这一步")
+            }
         }
         .background(cardSurface, in: RoundedRectangle(cornerRadius: 8))
         .overlay {
@@ -1760,6 +2370,17 @@ private struct WorkflowNodeCard: View {
         )
         .compositingGroup()
         .onTapGesture { onSelect(false) }
+        .contextMenu {
+            if !isReadOnly {
+                Button("重跑此节点") { onRerun?(false) }
+                Button("从此处重跑下游") { onRerun?(true) }
+                if state?.status == .failed {
+                    Button("重试失败节点及下游") { onRetry?() }
+                }
+            } else {
+                Text("历史回放为只读，不会修改当前图")
+            }
+        }
         .gesture(
             DragGesture(minimumDistance: 2, coordinateSpace: .named("canvas"))
                 .onChanged { value in
@@ -1925,6 +2546,9 @@ private struct WorkflowNodeInspector: View {
     var onDisconnectInput: ((String) -> Void)?
     var onSaveToNotes: ((String, String) -> String)?
     var runID: UUID?
+    var isReadOnly: Bool = false
+    var onRerunNode: (() -> Void)?
+    var onRerunDownstream: (() -> Void)?
     var onReferenceToChat: ((CanvasContextReference) -> Void)?
     var onOpenCheckpoint: ((WorkflowCheckpointRequest) -> Void)?
     var onViewNodeContext: ((AgentContextPacket) -> Void)?
@@ -1936,6 +2560,24 @@ private struct WorkflowNodeInspector: View {
         GeometryReader { proxy in
             ScrollView {
                 Group {
+                    if isReadOnly {
+                        Label("历史只读回放：节点状态、输出与日志来自当时运行；退出后恢复当前图。", systemImage: "clock.arrow.circlepath")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(CodexTheme.orange)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(CodexTheme.orange.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
+                    } else {
+                        HStack(spacing: 8) {
+                            CodexButton(title: "重跑此节点", compact: true) { onRerunNode?() }
+                            CodexButton(title: "从此处重跑下游", compact: true) { onRerunDownstream?() }
+                            if runState?.status == .failed {
+                                Text("失败节点可重试；确认框会列出实际受影响节点。")
+                                    .font(.system(size: 8.5))
+                                    .foregroundStyle(CodexTheme.tertiary)
+                            }
+                        }
+                    }
                     if node.kind == "checkpoint" || runState?.contextPacket != nil {
                         checkpointAndContextSection
                     }
@@ -1979,7 +2621,7 @@ private struct WorkflowNodeInspector: View {
     @ViewBuilder
     private var checkpointAndContextSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let request = checkpointRequest {
+            if let request = checkpointRequest, !isReadOnly {
                 HStack(spacing: 8) {
                     Label("等待补充资料或确认", systemImage: "hand.raised.fill")
                         .font(.system(size: 10.5, weight: .semibold))
@@ -2040,9 +2682,30 @@ private struct WorkflowNodeInspector: View {
                 TextField("名称", text: $node.title)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11))
+                    .disabled(isReadOnly)
                     .padding(8)
                     .background(CodexTheme.input, in: RoundedRectangle(cornerRadius: 6))
                     .overlay { RoundedRectangle(cornerRadius: 6).stroke(CodexTheme.border) }
+            }
+
+            inspectorField("这一步做什么（显示在步骤卡上）") {
+                TextField(
+                    WorkflowStepPlanner.defaultNote(for: node.kind),
+                    text: Binding(
+                        get: { node.stepNote ?? "" },
+                        set: { newValue in
+                            node.stepNote = newValue.isEmpty ? nil : String(newValue.prefix(500))
+                        }
+                    ),
+                    axis: .vertical
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 10.5))
+                .lineLimit(1...3)
+                .disabled(isReadOnly)
+                .padding(8)
+                .background(CodexTheme.input, in: RoundedRectangle(cornerRadius: 6))
+                .overlay { RoundedRectangle(cornerRadius: 6).stroke(CodexTheme.border) }
             }
 
             if let note = definition?.availabilityNote, !(definition?.isAvailable ?? true) {
@@ -2108,6 +2771,7 @@ private struct WorkflowNodeInspector: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .disabled(isReadOnly)
                             .help("断开连线，改用固定值")
                             .fixedSize()
                         } else {
@@ -2126,6 +2790,7 @@ private struct WorkflowNodeInspector: View {
                                     .font(.system(size: 9))
                             }
                             .menuStyle(.borderlessButton)
+                            .disabled(isReadOnly)
                             .fixedSize()
                             if let fixedValue, !fixedValue.isEmpty {
                                 Text("固定值：\(fixedValue)")
@@ -2330,7 +2995,7 @@ private struct WorkflowNodeInspector: View {
                                 exportRoadmap(content)
                             }
                         }
-                        if let onSaveToNotes {
+                        if let onSaveToNotes, !isReadOnly {
                             CodexButton(title: "存为笔记", systemImage: "note.text", compact: true) {
                                 noteFeedback = onSaveToNotes(node.title, content)
                             }
@@ -2690,21 +3355,21 @@ private struct WorkflowNodeInspector: View {
     private func stringBinding(_ key: String) -> Binding<String> {
         Binding(
             get: { node.parameters[key]?.stringValue ?? "" },
-            set: { node.parameters[key] = .string($0) }
+            set: { guard !isReadOnly else { return }; node.parameters[key] = .string($0) }
         )
     }
 
     private func intBinding(_ key: String) -> Binding<Int> {
         Binding(
             get: { node.parameters[key]?.intValue ?? 0 },
-            set: { node.parameters[key] = .int($0) }
+            set: { guard !isReadOnly else { return }; node.parameters[key] = .int($0) }
         )
     }
 
     private func boolBinding(_ key: String) -> Binding<Bool> {
         Binding(
             get: { node.parameters[key]?.boolValue ?? false },
-            set: { node.parameters[key] = .bool($0) }
+            set: { guard !isReadOnly else { return }; node.parameters[key] = .bool($0) }
         )
     }
 }

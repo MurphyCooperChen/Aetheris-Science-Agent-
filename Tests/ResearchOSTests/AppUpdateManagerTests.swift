@@ -158,6 +158,34 @@ final class AppUpdateManagerTests: XCTestCase {
         }
     }
 
+    func testSignedMinimumBuildForcesUpdateWithoutSkipping() async throws {
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
+        let bundle = try makeVersionBundle(version: "1.0.0", build: "10")
+        let manager = makeManager(signer: signer, bundle: bundle)
+        let floor = "12"
+        let manifest = try sign(replacing(
+            makeManifest(version: "1.1.0", build: "12"),
+            minimumSupportedBuild: floor
+        ), key: signingKey)
+        UpdateMockURLProtocol.handler = { request in try Self.response(request, manifest) }
+
+        await manager.checkForUpdates()
+        XCTAssertEqual(manager.state, .forced(manifest))
+        XCTAssertTrue(manager.isForced(manifest))
+        XCTAssertFalse(manager.silentUpdateAvailable)
+        manager.skip(manifest)
+        XCTAssertEqual(manager.state, .forced(manifest), "forced floor cannot be skipped away")
+        manager.state = .checking
+        XCTAssertEqual(manager.forcedManifest, manifest, "download/check transitions must not lift the block")
+
+        var current = manifest
+        current.minimumSupportedBuild = "9"
+        XCTAssertFalse(manager.isForced(current))
+        current.minimumSupportedBuild = "not-a-build"
+        XCTAssertFalse(manager.isForced(current), "invalid optional floor is ignored after manifest signature validation")
+    }
+
     func testRejectsZeroNonNumericAndOversizedBuildBeforeSignatureTrust() async throws {
         let signingKey = Curve25519.Signing.PrivateKey()
         let signer = try AppReleaseSigner(publicKeyData: signingKey.publicKey.rawRepresentation)
@@ -530,7 +558,8 @@ final class AppUpdateManagerTests: XCTestCase {
         signature: String? = nil,
         size: Int? = nil,
         file: String? = nil,
-        sha256: String? = nil
+        sha256: String? = nil,
+        minimumSupportedBuild: String?? = nil
     ) -> AppReleaseManifest {
         AppReleaseManifest(
             keyID: keyID ?? manifest.keyID,
@@ -542,7 +571,8 @@ final class AppUpdateManagerTests: XCTestCase {
             sha256: sha256 ?? manifest.sha256,
             signature: signature ?? manifest.signature,
             size: size ?? manifest.size,
-            publishedAt: manifest.publishedAt
+            publishedAt: manifest.publishedAt,
+            minimumSupportedBuild: minimumSupportedBuild ?? manifest.minimumSupportedBuild
         )
     }
 

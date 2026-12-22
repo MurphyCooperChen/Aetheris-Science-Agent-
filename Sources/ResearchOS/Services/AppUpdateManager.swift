@@ -15,6 +15,9 @@ struct AppReleaseManifest: Codable, Equatable {
     let publishedAt: String?
     /// 旧清单没有 keyID，解码时为 nil，并仅允许走受限的 V1 兼容验证。
     let keyID: String?
+    /// Optional signed floor. Builds below this value must update before using
+    /// incompatible local data or services. Absence means no forced floor.
+    var minimumSupportedBuild: String?
 
     init(
         keyID: String?,
@@ -26,9 +29,11 @@ struct AppReleaseManifest: Codable, Equatable {
         sha256: String,
         signature: String,
         size: Int?,
-        publishedAt: String?
+        publishedAt: String?,
+        minimumSupportedBuild: String? = nil
     ) {
         self.keyID = keyID
+        self.minimumSupportedBuild = minimumSupportedBuild
         self.version = version
         self.build = build
         self.minimumOS = minimumOS
@@ -51,7 +56,8 @@ struct AppReleaseManifest: Codable, Equatable {
         signature: String,
         size: Int?,
         publishedAt: String?,
-        keyID: String? = nil
+        keyID: String? = nil,
+        minimumSupportedBuild: String? = nil
     ) {
         self.init(
             keyID: keyID,
@@ -63,7 +69,8 @@ struct AppReleaseManifest: Codable, Equatable {
             sha256: sha256,
             signature: signature,
             size: size,
-            publishedAt: publishedAt
+            publishedAt: publishedAt,
+            minimumSupportedBuild: minimumSupportedBuild
         )
     }
 }
@@ -112,7 +119,8 @@ nonisolated struct AppReleaseSigner {
 
         // 过渡期只允许无 keyID 或显式 release-v1 的清单使用旧 V1 payload。
         // 其他受信任的新 keyID 不得降级到不绑定 keyID 的签名格式。
-        if manifest.keyID == nil || manifest.keyID == Self.releaseV1KeyID,
+        if (manifest.keyID == nil || manifest.keyID == Self.releaseV1KeyID),
+           manifest.minimumSupportedBuild == nil,
            let legacyKey = publicKeys[Self.releaseV1KeyID],
            legacyKey.isValidSignature(signature, for: AppUpdateManager.v1SignaturePayload(manifest)) {
             return
@@ -217,6 +225,7 @@ final class AppUpdateManager {
         case idle
         case checking
         case available(AppReleaseManifest)
+        case forced(AppReleaseManifest)
         case downloading(Double)
         case ready(URL, AppReleaseManifest)
         case upToDate
@@ -245,6 +254,9 @@ final class AppUpdateManager {
     }
 
     private let releasePaused: Bool
+    /// Latched for the lifetime of this manager: changing download/check state
+    /// must not lift a signed minimum-build block.
+    private(set) var forcedManifest: AppReleaseManifest?
 
     init(
         session: URLSession? = nil,
@@ -382,6 +394,11 @@ final class AppUpdateManager {
     }
 
     func skip(_ manifest: AppReleaseManifest) {
+        if isForced(manifest) {
+            silentUpdateAvailable = false
+            state = .forced(manifest)
+            return
+        }
         skippedBuild = manifest.build
         silentUpdateAvailable = false
         state = .idle
@@ -412,14 +429,16 @@ final class AppUpdateManager {
             try Self.validateManifest(manifest)
             try verifySignature(manifest)
             lastSuccessfulCheck = Date()
-            if isNewer(manifest) {
-                if silent && isSkipped(manifest) {
+            let forced = isForced(manifest)
+            if forced { forcedManifest = manifest }
+            if isNewer(manifest) || forced {
+                if silent && !forced && isSkipped(manifest) {
                     silentUpdateAvailable = false
                     state = .idle
                     return
                 }
-                silentUpdateAvailable = silent
-                state = .available(manifest)
+                silentUpdateAvailable = silent && !forced
+                state = forced ? .forced(manifest) : .available(manifest)
             } else {
                 silentUpdateAvailable = false
                 state = .upToDate
@@ -762,7 +781,7 @@ final class AppUpdateManager {
     }
 
     nonisolated static func v2SignaturePayload(_ manifest: AppReleaseManifest, keyID: String) -> Data {
-        let text = [
+        var parts = [
             "AetherisReleaseV2",
             keyID,
             manifest.version,
@@ -770,8 +789,11 @@ final class AppUpdateManager {
             manifest.file,
             manifest.sha256.lowercased(),
             String(manifest.size ?? 0),
-        ].joined(separator: "\n")
-        return Data(text.utf8)
+        ]
+        // Preserve the exact legacy V2 payload for ordinary manifests. Only a
+        // forced-floor manifest appends an eighth line.
+        if let floor = manifest.minimumSupportedBuild { parts.append(floor) }
+        return Data(parts.joined(separator: "\n").utf8)
     }
 
     nonisolated static func validateManifest(_ manifest: AppReleaseManifest) throws {
@@ -787,6 +809,12 @@ final class AppUpdateManager {
               size > 0,
               isSafeRelativeFile(manifest.file) else {
             throw AppUpdateError.invalidFeed
+        }
+        if let floor = manifest.minimumSupportedBuild {
+            guard Self.isValidBuildNumber(floor),
+                  Self.compareBuildNumbers(floor, manifest.build) != .orderedDescending else {
+                throw AppUpdateError.invalidFeed
+            }
         }
         guard Int64(size) <= maximumDownloadBytes else {
             throw AppUpdateError.downloadTooLarge
@@ -849,6 +877,14 @@ final class AppUpdateManager {
             hasher.update(data: data)
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    func isForced(_ manifest: AppReleaseManifest) -> Bool {
+        guard let floor = manifest.minimumSupportedBuild,
+              Self.isValidBuildNumber(floor) else { return false }
+        let currentBuild = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+        guard Self.isValidBuildNumber(currentBuild) else { return true }
+        return Self.compareBuildNumbers(currentBuild, floor) == .orderedAscending
     }
 
     private func isNewer(_ manifest: AppReleaseManifest) -> Bool {

@@ -64,9 +64,9 @@ private struct GenericFeatureRow: View {
         if feature.availability == .unavailable {
             switch feature.control {
             case .toggle:
-                SettingsUnavailableToggle(reason: feature.reason ?? "该功能尚未接入。")
+                SettingsUnavailableToggle(reason: feature.reason ?? "该功能当前不支持。")
             case .button:
-                SettingsUnavailableButton(title: "尚未开放", reason: feature.reason ?? "该功能尚未接入。")
+                SettingsUnavailableButton(title: "当前不可用", reason: feature.reason ?? "该功能当前不支持。")
             case .picker:
                 Picker("", selection: .constant("未接入")) {
                     Text("未接入").tag("未接入")
@@ -75,20 +75,20 @@ private struct GenericFeatureRow: View {
                 .frame(width: 120)
                 .controlSize(.small)
                 .disabled(true)
-                .help(feature.reason ?? "该功能尚未接入。")
+                .help(feature.reason ?? "该功能当前不支持。")
             case .textField:
                 TextField(feature.title, text: .constant(""))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 190)
                     .controlSize(.small)
                     .disabled(true)
-                    .help(feature.reason ?? "该功能尚未接入。")
+                    .help(feature.reason ?? "该功能当前不支持。")
             case .textEditor:
                 TextEditor(text: .constant(""))
                     .font(.system(size: 10))
                     .frame(width: 230, height: 72)
                     .disabled(true)
-                    .help(feature.reason ?? "该功能尚未接入。")
+                    .help(feature.reason ?? "该功能当前不支持。")
             case .status, .none:
                 Text("未接入")
                     .font(.system(size: 9.5))
@@ -200,9 +200,9 @@ struct SettingsResearchPage: View {
                 }
             }
             SettingsGroupCard("学科能力边界") {
-                SettingsRow(icon: "flask", title: "化学研究", detail: "RDKit 分子描述符可用于固定分析；完整反应、合成与文献工具尚未接入。") { Text("基础可用") }
-                SettingsRow(icon: "function", title: "数学研究", detail: "公式识别、符号计算与证明节点尚未接入。", availability: .unavailable, reason: "数学专用工具尚未接入。") {
-                    SettingsUnavailableButton(title: "未接入", reason: "公式识别与符号计算尚未接入。")
+                SettingsRow(icon: "flask", title: "化学研究", detail: "RDKit 分子描述符可用于固定分析；完整反应、合成与文献工具当前不支持。") { Text("基础可用") }
+                SettingsRow(icon: "function", title: "数学研究", detail: "公式识别、符号计算与证明节点当前不支持。", availability: .unavailable, reason: "数学专用工具当前不支持。") {
+                    SettingsUnavailableButton(title: "未接入", reason: "公式识别与符号计算当前不支持。")
                 }
                 SettingsRow(icon: "atom", title: "物理 / 通用理工科", detail: "支持论文、数据集、笔记与 DAG 分析流程。") { Text("基础可用") }
                 SettingsRow(icon: "books.vertical", title: "文科研究", detail: "可使用通用 PDF、文本与证据整理；没有专门的定性分析或引文风格后端。", showsDivider: false) { Text("通用能力") }
@@ -284,12 +284,149 @@ struct SettingsWorkspacePage: View {
 
 struct SettingsExecutionPage: View {
     @Environment(WorkspaceStore.self) private var store
+    @Environment(AgentStore.self) private var agentStore
+    let runtime: AgentRuntime?
+    let cloudAccount: CloudSessionCoordinator
+    @State private var snapshots: [AgentWriteSnapshot] = []
+    @State private var showingRestoreConfirmation: AgentWriteSnapshot?
+    @State private var showingDefaultRulesConfirmation = false
+    @State private var trustNotice: String?
+    @State private var showingTrustNotice = false
+    @State private var macOSPermissionCheck = 0
 
     var body: some View {
         @Bindable var store = store
-        SettingsScrollPage(section: .execution, subtitle: "真实审批、路径、密钥和网络边界；未验证的操作系统级隔离不会被描述为沙箱。") {
-            SettingsGroupCard("能力 × 作用域 × 授权") {
-                Text("作用于普通 Agent 对话；Mission/Workflow 沿用各自既有审批。“允许”不会关闭文件写入、受限命令和 MCP 的一次性人工审批。覆盖、补丁、删除及研究查询/网页文本外发始终需要二次确认；同一位置禁止优先，最长子目录规则优先。网络“工作区”表示内置研究服务（Crossref / 知网），“全部网站”仍受私网与导航安全策略约束。")
+        SettingsScrollPage(section: .execution, subtitle: "统一管理 Agent 授权、临时信任、文件快照、macOS 权限与云端连接；未验证的状态不会显示为正常。") {
+            SettingsGroupCard("信任与连接中心") {
+                SettingsRow(icon: "sparkles", title: "Agent 授权模式", detail: AgentTrustMode.smart.detail) {
+                    Picker("授权模式", selection: $store.settings.agentPermissions.trustMode) {
+                        ForEach(AgentTrustMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .labelsHidden().frame(width: 112).controlSize(.small)
+                    .onChange(of: store.settings.agentPermissions.trustMode) { _, _ in store.save() }
+                }
+                SettingsRow(icon: "folder.badge.person.crop", title: "当前工作区", detail: store.settings.workspaceName) {
+                    Text("仅当前目录").font(.system(size: 9.5)).foregroundStyle(CodexTheme.secondary)
+                }
+                SettingsRow(
+                    icon: "clock.badge.checkmark",
+                    title: "本任务临时授权",
+                    detail: runtime == nil
+                        ? "独立窗口未连接主运行时；请从主窗口打开信任中心。"
+                        : (runtime?.taskPermissionsPaused == true
+                            ? "已暂停；所有临时授权已清空，恢复后也需重新批准。"
+                            : "\(runtime?.activeTaskPermissionGrantCount ?? 0) 条生效中；仅保存在内存，取消任务或重启后失效。")
+                ) {
+                    HStack(spacing: 7) {
+                        if runtime?.taskPermissionsPaused == true {
+                            Button("恢复") { runtime?.resumeTaskPermissions(); refreshSnapshots() }
+                                .controlSize(.small)
+                        }
+                        Button("暂停并清空") {
+                            runtime?.pauseAllTaskPermissions()
+                            refreshSnapshots()
+                        }
+                        .controlSize(.small)
+                        .disabled(runtime == nil || runtime?.taskPermissionsPaused == true)
+                    }
+                }
+                SettingsRow(icon: "checkmark.shield", title: "待处理审批", detail: "需要你核对的工具与浏览器操作；危险操作只能逐次确认。") {
+                    Text("\(runtime?.pendingApprovals.count ?? 0) 项")
+                        .font(.system(size: 10.5)).foregroundStyle((runtime?.pendingApprovals.isEmpty ?? true) ? CodexTheme.secondary : CodexTheme.orange)
+                }
+                SettingsRow(icon: "externaldrive.badge.timemachine", title: "自动写入快照", detail: "单文件最多 2 MB；每工作区保留最近 50 份且总计不超过 50 MB。恢复前校验文件哈希，外部改动不会被覆盖。", showsDivider: false) {
+                    Button("刷新") { refreshSnapshots() }.controlSize(.small)
+                }
+                ForEach(runtime?.taskPermissionGrantDetails ?? []) { grant in
+                    HStack(spacing: 8) {
+                        Image(systemName: grant.capability.icon).frame(width: 16)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(grant.capability.title) · \(grant.targetTitle)")
+                                .font(.system(size: 9, design: .monospaced)).lineLimit(1)
+                            Text("会话 \(grant.conversationID.uuidString.prefix(8)) · 仅内存")
+                                .font(.system(size: 8)).foregroundStyle(CodexTheme.tertiary)
+                        }
+                        Spacer()
+                        Button("撤销") { runtime?.revokeTaskPermission(grant) }
+                            .controlSize(.small)
+                    }
+                }
+                if snapshots.isEmpty {
+                    Text("尚无自动修改快照。普通文本覆盖只有在快照成功后才会自动执行。")
+                        .font(.system(size: 9)).foregroundStyle(CodexTheme.tertiary)
+                } else {
+                    ForEach(snapshots.prefix(8)) { snapshot in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(snapshot.relativePath).font(.system(size: 9, design: .monospaced)).lineLimit(1)
+                                Text("\(snapshot.createdAt.formatted(date: .abbreviated, time: .standard)) · \(snapshot.byteCount) bytes")
+                                    .font(.system(size: 8)).foregroundStyle(CodexTheme.tertiary)
+                            }
+                            Spacer()
+                            Button("恢复") { showingRestoreConfirmation = snapshot }
+                                .controlSize(.small)
+                        }
+                    }
+                    if snapshots.count > 8 {
+                        Text("显示最近 8 份，共 \(snapshots.count) 份；旧快照会按限制自动清理。")
+                            .font(.system(size: 8.5)).foregroundStyle(CodexTheme.tertiary)
+                    }
+                }
+            }
+            SettingsGroupCard("macOS 权限 · 只读诊断") {
+                Text("这里不会主动发起授权请求。辅助功能与屏幕录制显示系统查询结果；自动化、完全磁盘访问和文件访问没有统一可靠的只读状态时会标为未知。")
+                    .font(.system(size: 9)).foregroundStyle(CodexTheme.secondary).fixedSize(horizontal: false, vertical: true)
+                trustPermissionRow(
+                    icon: "accessibility", title: "辅助功能",
+                    status: AXIsProcessTrusted() ? .granted : .notGranted,
+                    pane: "Accessibility"
+                )
+                trustPermissionRow(
+                    icon: "rectangle.inset.filled.on.rectangle", title: "屏幕录制",
+                    status: CGPreflightScreenCaptureAccess() ? .granted : .notGranted,
+                    pane: "ScreenCapture"
+                )
+                trustPermissionRow(
+                    icon: "app.connected.to.app.below.fill", title: "自动化 / Apple Events",
+                    status: .unknown, pane: "Automation"
+                )
+                trustPermissionRow(
+                    icon: "externaldrive.badge.lock", title: "完全磁盘与文件访问",
+                    status: .unknown, pane: "FullDiskAccess"
+                )
+                SettingsRow(icon: "bell", title: "通知", detail: "打开 macOS 通知设置；应用内待处理审批仍显示在“需要我”。", showsDivider: false) {
+                    Button("通知设置") { SettingsDiagnostics.openNotificationSettings() }
+                        .controlSize(.small)
+                }
+                Button("重新检测") { macOSPermissionCheck += 1 }.controlSize(.small)
+                    .id(macOSPermissionCheck)
+            }
+            SettingsGroupCard("云端与模型连接") {
+                SettingsRow(icon: "cloud", title: "Aetheris 账户 / Cloudflare 中继", detail: cloudConnectionDetail) {
+                    Text(cloudConnectionStatus).font(.system(size: 9.5)).foregroundStyle(cloudConnectionColor)
+                }
+                SettingsRow(icon: "cpu", title: "模型配置与密钥", detail: "\(agentStore.snapshot.profiles.count) 个已保存模型配置。此处不批量读取 Keychain，也不把未测试的网络连接标为有效。") {
+                    Button("管理模型") { NotificationCenter.default.post(name: .labCrewShowSettings, object: AetherisSettingsSection.models) }
+                        .controlSize(.small)
+                }
+                SettingsRow(icon: "point.3.connected.trianglepath.dotted", title: "GitHub / Cloudflare 账户授权", detail: "当前应用没有已连接的 GitHub 或独立 Cloudflare 账户授权；不会把本机 gh/cloudflared 登录状态推断为应用授权。") {
+                    Text("未配置").font(.system(size: 9.5)).foregroundStyle(CodexTheme.tertiary)
+                }
+                SettingsRow(icon: "globe", title: "浏览器站点", detail: "站点授权按域名保存在上方规则中；登录、验证码和密码框始终由你手动处理。", showsDivider: false) {
+                    Text("按域名").font(.system(size: 9.5)).foregroundStyle(CodexTheme.secondary)
+                }
+            }
+            SettingsGroupCard("Agent 高级规则 · 能力 × 作用域 × 授权") {
+                HStack {
+                    Text("持久规则与默认模式")
+                        .font(.system(size: 10, weight: .semibold))
+                    Spacer()
+                    Button("恢复默认规则") { showingDefaultRulesConfirmation = true }
+                        .controlSize(.small)
+                }
+                Text("作用于普通 Agent 对话；Mission/Workflow 沿用各自既有审批。拒绝规则和硬性保护最优先；同一位置最长子目录规则优先，同一路径 deny 优先。智能模式仅自动执行普通读取、新文件/单文件小补丁（先快照）、窄范围元数据命令和被动页面观察。删除、移动、批量修改、工作区外引用、敏感文件、任意脚本/安装/联网、交互提交和外发数据仍需确认。网络“工作区”表示内置研究服务（Crossref / 知网），网站“指定域名”不会扩大为全部网站。")
                     .font(.system(size: 9.5))
                     .foregroundStyle(CodexTheme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -323,12 +460,138 @@ struct SettingsExecutionPage: View {
                 boundary("key", "API Key 存储", "模型密钥仅保存于 macOS Keychain，不写入工作区 JSON。")
                 boundary("network", "模型网络请求", "只发送到已配置服务商；远程 HTTP 默认拒绝，loopback 可用于本地服务。", showsDivider: false)
             }
-            SettingsGroupCard("尚未开放或未验证") {
-                unavailable("terminal", "终端 / Shell", "不执行模型生成的任意命令，也不提供交互式终端。", "任意 Shell 尚未开放。")
-                unavailable("shippingbox", "自定义 Python / 依赖安装", "不能运行任意脚本或 pip/conda 安装；MATLAB 适配器也未接入。", "自定义依赖尚未开放。")
+            SettingsGroupCard("当前不可用或未验证") {
+                unavailable("terminal", "终端 / Shell", "不执行模型生成的任意命令，也不提供交互式终端。", "任意 Shell 当前不可用。")
+                unavailable("shippingbox", "自定义 Python / 依赖安装", "不能运行任意脚本或 pip/conda 安装；MATLAB 适配器也未接入。", "自定义依赖当前不可用。")
                 boundary("books.vertical", "文献联网检索", "Crossref 只检索公开题录；查询外发前按设置批准，不自动下载 PDF。")
-                unavailable("puzzlepiece", "MCP / 第三方插件", "没有完整 MCP 运行时与插件安装。", "MCP 与第三方插件尚未开放。")
+                unavailable("puzzlepiece", "MCP / 第三方插件", "没有完整 MCP 运行时与插件安装。", "MCP 与第三方插件当前不可用。")
                 boundary("exclamationmark.triangle", "操作系统级沙箱", "固定脚本仍是本机进程而非强隔离；可访问当前用户有权读取的文件，逐次批准不等于完整文件系统或网络隔离。", showsDivider: false)
+            }
+        }
+        .onAppear { refreshSnapshots() }
+        .confirmationDialog(
+            "恢复这份写入前快照？",
+            isPresented: Binding(
+                get: { showingRestoreConfirmation != nil },
+                set: { if !$0 { showingRestoreConfirmation = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("恢复原文", role: .destructive) {
+                guard let snapshot = showingRestoreConfirmation else { return }
+                do {
+                    try runtime?.restoreWriteSnapshot(snapshot)
+                    trustNotice = "已恢复 \(snapshot.relativePath) 的写入前内容。"
+                } catch {
+                    trustNotice = error.localizedDescription
+                }
+                showingRestoreConfirmation = nil
+                refreshSnapshots()
+                showingTrustNotice = true
+            }
+            Button("取消", role: .cancel) { showingRestoreConfirmation = nil }
+        } message: {
+            Text("只会在当前文件仍匹配该次自动修改后的哈希时恢复；若文件又被其他操作修改，将拒绝覆盖。")
+        }
+        .confirmationDialog(
+            "恢复默认权限规则？",
+            isPresented: $showingDefaultRulesConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("恢复默认", role: .destructive) {
+                store.settings.agentPermissions.rules = AgentPermissionSettings.defaultRules
+                store.settings.agentPermissions.trustMode = AgentPermissionSettings.defaultTrustMode
+                store.save()
+                trustNotice = "已恢复默认规则与逐次确认模式；审计、快照和当前临时授权未删除。"
+                showingTrustNotice = true
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("这会移除当前工作区的持久允许/拒绝规则及指定网站例外。任务临时授权和写入快照不受影响。")
+        }
+        .alert("信任中心", isPresented: $showingTrustNotice) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text(trustNotice ?? "")
+        }
+    }
+
+    private func refreshSnapshots() {
+        snapshots = runtime?.writeSnapshots() ?? []
+    }
+
+    private var cloudConnectionStatus: String {
+        switch cloudAccount.state {
+        case .signedIn: "已登录"
+        case .restoring: "检测中"
+        case .signedOut: "未登录"
+        case .unavailable: "暂时无法验证"
+        case .needsReauthentication: "需重新登录"
+        }
+    }
+
+    private var cloudConnectionDetail: String {
+        switch cloudAccount.state {
+        case .signedIn:
+            return "\(cloudAccount.user?.email ?? "云端会话有效")；访问令牌到期前会尝试静默刷新，网络或 5xx 错误不会清除登录态。"
+        case .restoring:
+            return "正在恢复会话；不会把暂时无法连接当作退出登录。"
+        case .signedOut:
+            return "本地模型可独立使用；需要云端中继时再登录，不强制授权。"
+        case .unavailable(let message):
+            return "登录态已保留，但当前无法完成验证：\(message)"
+        case .needsReauthentication(let message):
+            return "云端明确要求重新认证：\(message)"
+        }
+    }
+
+    private var cloudConnectionColor: Color {
+        switch cloudAccount.state {
+        case .signedIn: CodexTheme.green
+        case .restoring, .unavailable: CodexTheme.orange
+        case .needsReauthentication: .red
+        case .signedOut: CodexTheme.tertiary
+        }
+    }
+
+    @MainActor
+    private enum TrustPermissionStatus {
+        case granted, notGranted, unknown
+        var title: String {
+            switch self {
+            case .granted: "已授权"
+            case .notGranted: "未授权"
+            case .unknown: "未知"
+            }
+        }
+        var color: Color {
+            switch self {
+            case .granted: CodexTheme.green
+            case .notGranted: CodexTheme.orange
+            case .unknown: CodexTheme.tertiary
+            }
+        }
+    }
+
+    private func trustPermissionRow(
+        icon: String,
+        title: String,
+        status: TrustPermissionStatus,
+        pane: String,
+        showsDivider: Bool = true
+    ) -> some View {
+        SettingsRow(
+            icon: icon,
+            title: title,
+            detail: status == .unknown
+                ? "系统没有提供统一的只读状态；请在系统设置中核对。"
+                : "状态来自当前系统查询；修改后可重新检测。",
+            showsDivider: showsDivider
+        ) {
+            HStack(spacing: 7) {
+                Text(status.title).font(.system(size: 9.5)).foregroundStyle(status.color)
+                Button("系统设置") { SettingsDiagnostics.openPrivacySettings(pane) }
+                    .controlSize(.small)
             }
         }
     }
@@ -347,6 +610,7 @@ struct SettingsExecutionPage: View {
 }
 
 private struct AgentPermissionRow: View {
+    @Environment(WorkspaceStore.self) private var store
     let capability: AgentCapability
     @Binding var rules: [AgentPermissionRule]
     let onChange: () -> Void
@@ -379,7 +643,7 @@ private struct AgentPermissionRow: View {
                 }
                 Spacer()
                 if capability == .mcp {
-                    Text("运行时尚未接入").font(.system(size: 8.5)).foregroundStyle(CodexTheme.tertiary)
+                    Text("运行时当前不支持").font(.system(size: 8.5)).foregroundStyle(CodexTheme.tertiary)
                 }
             }
             ForEach(capabilityRules) { rule in
@@ -396,7 +660,7 @@ private struct AgentPermissionRow: View {
                     }
                     .labelsHidden().frame(width: 92).controlSize(.small)
                     .accessibilityIdentifier(rule.scope == .workspace ? "permission.decision.\(capability.rawValue)" : "permission.decision.\(capability.rawValue).\(rule.scope.rawValue)")
-                    if rule.scope == .subdirectory {
+                    if rule.scope == .subdirectory || (rule.scope == .global && !rule.path.isEmpty) {
                         Button("删除例外") { remove(rule) }
                             .buttonStyle(.plain)
                             .font(.system(size: 8.5))
@@ -451,7 +715,9 @@ private struct AgentPermissionRow: View {
         case .subdirectory:
             return "子目录 · \(rule.path)"
         case .global:
-            return "全部公开网站（仍拦截私网/元数据地址）"
+            return rule.path.isEmpty
+                ? "全部公开网站（仍拦截私网/元数据地址）"
+                : "指定域名 · \(rule.path)（含子域名）"
         }
     }
 
@@ -483,20 +749,14 @@ private struct AgentPermissionRow: View {
         path: String,
         decision: AgentPermissionDecision
     ) {
-        var settings = AgentPermissionSettings(rules: rules)
+        var settings = store.settings.agentPermissions
+        settings.rules = rules
         AgentPermissionEngine.updateRule(
             capability: capability, scope: scope, path: path,
             decision: decision, settings: &settings
         )
         rules = settings.rules
         onChange()
-    }
-}
-
-private extension AgentPermissionSettings {
-    init(rules: [AgentPermissionRule]) {
-        self.init()
-        self.rules = rules
     }
 }
 
@@ -560,10 +820,10 @@ struct SettingsShortcutsPage: View {
                 shortcut("添加节点", "右键空白 / 拖入预设", showsDivider: false)
             }
             SettingsGroupCard("自定义") {
-                SettingsRow(icon: "record.circle", title: "录制新快捷键", detail: "当前快捷键由应用菜单和画布固定实现。", availability: .unavailable, reason: "自定义快捷键录制尚未接入。") {
-                    SettingsUnavailableButton(title: "录制", reason: "快捷键重绑定尚未接入。")
+                SettingsRow(icon: "record.circle", title: "录制新快捷键", detail: "当前快捷键由应用菜单和画布固定实现。", availability: .unavailable, reason: "自定义快捷键录制当前不支持。") {
+                    SettingsUnavailableButton(title: "录制", reason: "快捷键重绑定当前不支持。")
                 }
-                SettingsRow(icon: "arrow.counterclockwise", title: "恢复默认", detail: "没有已修改的自定义按键。", availability: .unavailable, reason: "快捷键重绑定尚未接入。", showsDivider: false) {
+                SettingsRow(icon: "arrow.counterclockwise", title: "恢复默认", detail: "没有已修改的自定义按键。", availability: .unavailable, reason: "快捷键重绑定当前不支持。", showsDivider: false) {
                     SettingsUnavailableButton(title: "恢复", reason: "没有自定义按键可恢复。")
                 }
             }
@@ -601,10 +861,16 @@ struct SettingsAboutPage: View {
                         .help(AppUpdateManager.isReleasePaused ? "内测期暂停公开发布，正式发布后开放自动检查。" : "")
                 }
                 SettingsRow(icon: "arrow.down.circle", title: "检查更新", detail: updateStatus, showsDivider: false) {
-                    Button("检查更新") { Task { await updateManager.checkForUpdates() } }
-                        .controlSize(.small)
-                        .disabled(AppUpdateManager.isReleasePaused || updateManager.state == .checking)
-                        .help(AppUpdateManager.isReleasePaused ? "内测期暂停公开发布，不检查公开更新。" : "")
+                    if AppUpdateManager.isReleasePaused {
+                        Text("更新已暂停")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(CodexTheme.tertiary)
+                            .help("当前渠道不检查、不下载、不提示公开更新。")
+                    } else {
+                        Button("检查更新") { Task { await updateManager.checkForUpdates() } }
+                            .controlSize(.small)
+                            .disabled(updateManager.state == .checking)
+                    }
                 }
             }
             SettingsGroupCard("高级更新设置") {
@@ -620,6 +886,12 @@ struct SettingsAboutPage: View {
                 if case .available(let manifest) = updateManager.state {
                     SettingsRow(icon: "shippingbox", title: "发现 \(manifest.version)", detail: manifest.notes ?? "新版本已通过清单读取。") {
                         Button("下载并校验") { Task { await updateManager.downloadAndVerify(manifest) } }.controlSize(.small)
+                    }
+                }
+                if case .forced(let manifest) = updateManager.state {
+                    SettingsRow(icon: "exclamationmark.shield.fill", title: "需要更新到 \(manifest.version)", detail: "当前 build 低于此版本要求的最低兼容版本。请下载、校验并安装更新后继续；工作区资料不会被替换。") {
+                        Button("下载必需更新") { Task { await updateManager.downloadAndVerify(manifest) } }
+                            .controlSize(.small)
                     }
                 }
                 if case .ready(let archive, let manifest) = updateManager.state {
@@ -645,6 +917,7 @@ struct SettingsAboutPage: View {
                 : "安装包必须通过 SHA-256 与 Aetheris 签名校验。"
         case .checking: "正在检查…"
         case .available(let manifest): "发现新版本 \(manifest.version)（build \(manifest.build)）。"
+        case .forced(let manifest): "当前版本已低于最低兼容 build；必须更新到 \(manifest.version) 才能继续。"
         case .downloading(let progress): "正在下载 \(Int(progress * 100))%"
         case .ready(_, let manifest): "版本 \(manifest.version) 已下载并通过校验。"
         case .upToDate: "当前已是更新清单中的最新版本。"

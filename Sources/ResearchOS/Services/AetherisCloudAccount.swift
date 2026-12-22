@@ -74,6 +74,7 @@ extension CloudSessionCoordinator {
     var baseURLForDiagnostics: URL { baseURL }
 
     func fetchModelCatalog(session: URLSession = .shared) async throws -> [CloudModelDescriptor] {
+        // 模型目录是公开能力，不依赖账户登录；跟随当前云端 API origin。
         var request = URLRequest(url: baseURL.appendingPathComponent("v1/models"))
         request.httpMethod = "GET"
         request.timeoutInterval = 20

@@ -35,6 +35,39 @@ npx wrangler secret put AETHERIS_FINGERPRINT_PEPPER
 
 `RELAY_MODE=beta` 要求有效 v2 访问令牌、账户、设备和会话，不检查余额、不预扣或写积分流水，成功响应带 `X-Aetheris-Billing: beta-free`。过渡期旧 KV Bearer 仅在 `LEGACY_SESSIONS_ENABLED=true` 且尚未兑换时按兼容逻辑接受；完成一次性兑换后立即失效。`trial` 允许匿名调用且始终免费；`closed` 要求登录且有积分并进行预扣/结算；`open` 仅允许 `ADMIN_TOKEN` 管理调用，不经过用户积分。速率限制是 Worker isolate 内存中的 best-effort 固定窗口，不是全局限额或支付级风控。
 
+## 发布、迁移与回滚 Runbook
+
+以下步骤由运营人员在获得单独发布批准后执行；仓库中的脚本和文档不会自动部署。
+
+### 发布前
+
+1. 在仓库根目录运行 `./Scripts/preflight_release.sh`，处理全部 `FAIL`，记录 `SKIP` 的签名、公证或第三方运行时检查。
+2. 运行 `swift build --disable-sandbox` 与 `swift test --disable-sandbox`，保存退出码和测试总数。
+3. 将 `wrangler.jsonc` 中的 KV/D1 占位符替换为目标环境的**非 secret 资源 ID**；不要把真实 ID 提交回公开仓库，可使用本地未跟踪配置或部署时覆盖。
+4. 确认 `RELAY_MODE`、上游地址、模型价格和积分参数属于目标环境；先用测试账户验证注册、登录、余额、幂等中继和更新清单，不使用真实生产密钥做压测。
+
+### D1 迁移顺序与回滚
+
+1. 备份目标 D1，并在预发环境按顺序执行 `migrations/0001_identity.sql`、`0002_legacy_exchange_and_password_verification.sql`；记录执行时间、迁移文件名和行数校验。
+2. 生产先执行向后兼容的扩展式迁移（新增表/列、保留旧列），确认旧版 Worker 仍可读写后再切换 Worker。
+3. 若新版本异常，优先回滚 Worker 代码与 `RELAY_MODE`/价格配置；**不要立即删除新表、新列或回填数据**。只有确认旧版本兼容且已备份时，才执行经单独评审的逆向 SQL。
+4. 旧 KV 用户批量迁移先 dry-run；只有在保留 ID/积分、处理邮箱冲突并验证 D1 登录后才允许 apply。回滚期间暂停 `clearLegacyPassword`，避免破坏旧登录兼容链。
+
+### Worker 与更新站回滚
+
+- 使用 Cloudflare 的版本回滚到上一已知良好 Worker；恢复上一版非 secret 配置后重新检查 `/v1/health`、登录和余额。
+- 更新清单与 ZIP 采用不可变文件名和原子切换：保留上一版已签名 `manifest.json`、ZIP 与 SHA-256。异常时把 `updates/manifest.json` 恢复为上一版并刷新 CDN 缓存，不删除新包以便审计。
+- 暂停公开更新时，App 必须显示“更新已暂停”且不发起检查/下载；强制升级策略只能由已签名且经过验证的清单字段驱动，不能靠远程任意 JSON 关闭安全校验。
+- 强制最低版本使用清单可选字段 `minimumSupportedBuild`（纯数字 build，且不得高于该清单自身 `build`）。该字段仅在存在时追加到原 V2 签名 payload 的最后一行（普通清单 payload 不变）；旧版 App 不认识它，因此带此字段的新清单不能使用旧 V1 签名。低于下限的构建进入阻断页，不能“跳过此版本”；未配置该字段时保持普通可选更新。签名命令示例：`swift Scripts/sign_release.swift --archive Aetheris.zip --version 1.2.0 --build 120 --file Aetheris-1.2.0.zip --output manifest.json --minimum-supported-build 118`（真实私钥只从本机安全位置读取，不进入命令历史、仓库或日志）。
+
+### 密钥轮换
+
+- `ADMIN_TOKEN`、`UPSTREAM_API_KEY`、`AETHERIS_PASSWORD_PEPPER`、`AETHERIS_FINGERPRINT_PEPPER` 与 Ed25519 更新签名私钥分开管理，不写入 Git、日志、截图或反馈诊断。
+- 上游/管理员令牌：先在云端设置新 secret，再验证新旧切换窗口，最后撤销旧令牌。
+- 密码 pepper：轮换会影响既有密码验证，必须先设计双 pepper 解密/验证或强制重置流程；**不得直接替换后宣称平滑兼容**。
+- 更新签名密钥：使用 `keyID` 和受信任公钥列表轮换，保留旧公钥至少覆盖仍在安装的旧版本；私钥泄露时立即停用对应 keyID、发布撤销清单并评估强制升级。
+- 每季度或怀疑泄露时轮换；离开团队/设备丢失时立即撤销相关令牌和设备会话。真实资源 ID 不是密钥，但也不应出现在公开模板或截图中。
+
 ## API 摘要
 
 所有 JSON 错误均为 `{"error":{"code":"...","message":"..."}}`。认证使用 `Authorization: Bearer <session>`；管理接口使用 `Authorization: Bearer <ADMIN_TOKEN>`。

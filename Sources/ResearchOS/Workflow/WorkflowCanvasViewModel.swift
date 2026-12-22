@@ -13,6 +13,7 @@ final class WorkflowCanvasViewModel {
     var connectionHoverPort: (nodeID: UUID, portID: String)?
     var connectionHoverValid = false
     var lastIssue: WorkflowValidationIssue?
+    var isReadOnly = false
     private(set) var isDraggingNodes = false
     private var movementStart: [UUID: (x: Double, y: Double)] = [:]
 
@@ -63,7 +64,7 @@ final class WorkflowCanvasViewModel {
     }
 
     func moveSelected(by translation: CGSize) {
-        guard !selectedNodeIDs.isEmpty else { return }
+        guard !isReadOnly, !selectedNodeIDs.isEmpty else { return }
         for index in workflow.nodes.indices where selectedNodeIDs.contains(workflow.nodes[index].id) {
             workflow.nodes[index].x += Double(translation.width)
             workflow.nodes[index].y += Double(translation.height)
@@ -78,7 +79,7 @@ final class WorkflowCanvasViewModel {
     }
 
     func beginNodeMovement() {
-        guard !isDraggingNodes else { return }
+        guard !isReadOnly, !isDraggingNodes else { return }
         checkpoint()
         movementStart = workflow.nodes
             .filter { selectedNodeIDs.contains($0.id) }
@@ -104,7 +105,7 @@ final class WorkflowCanvasViewModel {
 
     /// - Parameter point: Coordinates in the canvas's scaled, offset coordinate space.
     func addNode(kind: String, at point: CGPoint) {
-        guard let definition = registry.definition(for: kind) else { return }
+        guard !isReadOnly, let definition = registry.definition(for: kind) else { return }
         checkpoint()
         let node = placeWithoutOverlap(definition.makeNode(x: Double(point.x), y: Double(point.y)))
         workflow.nodes.append(node)
@@ -142,6 +143,130 @@ final class WorkflowCanvasViewModel {
         WorkflowViewport(scale: scale, offsetX: Double(offset.width), offsetY: Double(offset.height))
     }
 
+    /// Adds a step in the simplified "flow" mental model and wires it to the
+    /// currently selected step when compatible ports exist. Returns the new
+    /// node id; callers decide whether to fit the viewport.
+    @discardableResult
+    func addFlowStep(kind: String) -> UUID? {
+        guard !isReadOnly, let definition = registry.definition(for: kind), definition.isAvailable else { return nil }
+        checkpoint()
+        let previous = selectedNode ?? workflow.nodes.last
+        let nextY: Double
+        if let previous {
+            nextY = previous.y + Self.estimatedHeight(previous) + 70
+        } else {
+            nextY = 80
+        }
+        var node = definition.makeNode(x: 80, y: nextY)
+        node.isCollapsed = true
+        workflow.nodes.append(node)
+        selectedNodeIDs = [node.id]
+        selectedEdgeID = nil
+
+        if let previous {
+            autoConnect(from: previous, to: node)
+        }
+        scheduleSave(immediately: true)
+        return node.id
+    }
+
+    /// Best-effort sequential wiring for the simplified flow. Only connects
+    /// when `WorkflowGraph.canConnect` accepts the pair, so type rules and
+    /// cycle protection stay authoritative. Port matching is deliberately
+    /// conservative: task-instruction/control inputs are never auto-wired.
+    private func autoConnect(from source: WorkflowNode, to target: WorkflowNode) {
+        let blockedInputs: Set<String> = ["instruction", "when", "query", "smiles", "prompt", "value"]
+        let semanticPairs: [String: String] = [
+            "text": "documents",
+            "report": "documents",
+            "quality": "report",
+            "table": "tables",
+            "files": "attachments",
+            "papers": "paper_refs"
+        ]
+        var usedInputs = Set<String>()
+        var connected = 0
+        for output in source.outputs {
+            for input in target.inputs where !blockedInputs.contains(input.id) && !usedInputs.contains(input.id) {
+                guard WorkflowGraph.canConnect(
+                    source: source, sourcePortID: output.id,
+                    target: target, targetPortID: input.id,
+                    workflow: workflow
+                ) == nil else { continue }
+                let exact = output.id == input.id
+                let semantic = semanticPairs[output.id] == input.id
+                guard exact || semantic else { continue }
+                workflow.edges.append(WorkflowEdge(
+                    sourceNodeID: source.id,
+                    sourcePortID: output.id,
+                    targetNodeID: target.id,
+                    targetPortID: input.id
+                ))
+                usedInputs.insert(input.id)
+                connected += 1
+                break
+            }
+            if connected >= 3 { break }
+        }
+        if connected > 0 { lastIssue = nil }
+    }
+
+    /// 纵向流式布局：按依赖层级从上到下排列，同层节点横向并排。
+    /// 与既有 `autoLayout`（从左到右）并存，供"步骤流"模式一键整理。
+    func flowLayout() {
+        guard workflow.nodes.count >= 2 else { return }
+        checkpoint()
+        let nodes = workflow.nodes
+        let edges = workflow.edges
+        var indegree = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, 0) })
+        var children: [UUID: [UUID]] = [:]
+        for edge in edges {
+            guard indegree[edge.targetNodeID] != nil, indegree[edge.sourceNodeID] != nil else { continue }
+            indegree[edge.targetNodeID, default: 0] += 1
+            children[edge.sourceNodeID, default: []].append(edge.targetNodeID)
+        }
+        var levels: [[UUID]] = []
+        var current = indegree.filter { $0.value == 0 }.map(\.key)
+        var visited = Set<UUID>()
+        while !current.isEmpty {
+            current.sort { lhs, rhs in
+                (nodes.firstIndex { $0.id == lhs } ?? 0) < (nodes.firstIndex { $0.id == rhs } ?? 0)
+            }
+            levels.append(current)
+            visited.formUnion(current)
+            var next: [UUID] = []
+            for id in current {
+                for child in children[id] ?? [] {
+                    indegree[child, default: 0] -= 1
+                    if indegree[child] == 0 { next.append(child) }
+                }
+            }
+            current = next
+        }
+        // 环上的节点追加到末尾，保持无损。
+        let remaining = nodes.map(\.id).filter { !visited.contains($0) }
+        if !remaining.isEmpty { levels.append(remaining) }
+
+        let baseX: Double = 120
+        let gapY: Double = 64
+        let gapX: Double = 300
+        var y: Double = 60
+        for level in levels {
+            let totalWidth = Double(max(0, level.count - 1)) * gapX
+            var maxHeight: Double = 80
+            for (index, id) in level.enumerated() {
+                guard let nodeIndex = workflow.nodes.firstIndex(where: { $0.id == id }) else { continue }
+                let height = Self.estimatedHeight(workflow.nodes[nodeIndex])
+                maxHeight = max(maxHeight, height)
+                workflow.nodes[nodeIndex].x = baseX + Double(index) * gapX - totalWidth / 2
+                workflow.nodes[nodeIndex].y = y
+                workflow.nodes[nodeIndex].isCollapsed = true
+            }
+            y += maxHeight + gapY
+        }
+        scheduleSave(immediately: true)
+    }
+
     /// Inserts at a pointer position measured in the canvas view's local coordinates.
     /// The node's top-left follows the pointer; callers may subtract a drag offset first.
     @discardableResult
@@ -161,7 +286,7 @@ final class WorkflowCanvasViewModel {
     }
 
     func deleteEdge(_ edgeID: UUID) {
-        guard workflow.edges.contains(where: { $0.id == edgeID }) else { return }
+        guard !isReadOnly, workflow.edges.contains(where: { $0.id == edgeID }) else { return }
         checkpoint()
         workflow.edges.removeAll { $0.id == edgeID }
         if selectedEdgeID == edgeID { selectedEdgeID = nil }
@@ -169,7 +294,7 @@ final class WorkflowCanvasViewModel {
     }
 
     func deleteSelection() {
-        guard !selectedNodeIDs.isEmpty || selectedEdgeID != nil else { return }
+        guard !isReadOnly, !selectedNodeIDs.isEmpty || selectedEdgeID != nil else { return }
         checkpoint()
         if let edgeID = selectedEdgeID {
             workflow.edges.removeAll { $0.id == edgeID }
@@ -181,6 +306,9 @@ final class WorkflowCanvasViewModel {
             workflow.edges.removeAll { ids.contains($0.sourceNodeID) || ids.contains($0.targetNodeID) }
             workflow.groups.indices.forEach { index in
                 workflow.groups[index].nodeIDs.removeAll { ids.contains($0) }
+            }
+            workflow.annotations.indices.forEach { index in
+                workflow.annotations[index].targetNodeIDs.removeAll { ids.contains($0) }
             }
             selectedNodeIDs.removeAll()
         }
@@ -345,7 +473,7 @@ final class WorkflowCanvasViewModel {
     }
 
     func duplicateSelection() {
-        guard !selectedNodeIDs.isEmpty else { return }
+        guard !isReadOnly, !selectedNodeIDs.isEmpty else { return }
         var idMap: [UUID: UUID] = [:]
         let originals = workflow.nodes.filter { selectedNodeIDs.contains($0.id) }
         for var node in originals {
@@ -369,7 +497,7 @@ final class WorkflowCanvasViewModel {
     }
 
     func updateSelectedNode(_ mutate: (inout WorkflowNode) -> Void) {
-        guard let id = selectedNodeIDs.first,
+        guard !isReadOnly, let id = selectedNodeIDs.first,
               let index = workflow.nodes.firstIndex(where: { $0.id == id }) else { return }
         mutate(&workflow.nodes[index])
         scheduleSave()
@@ -478,6 +606,7 @@ final class WorkflowCanvasViewModel {
         let mid = WorkflowCanvasLayout.edgeMidpoint(start, end)
         checkpoint()
         var node = definition.makeNode(x: Double(mid.x - 107), y: Double(mid.y - 50))
+        node.isCollapsed = true
         node = placeWithoutOverlap(node)
         workflow.nodes.append(node)
 
@@ -527,6 +656,16 @@ final class WorkflowCanvasViewModel {
         return node.id
     }
 
+    /// Updates the natural-language "what this step does" caption. Empty
+    /// strings clear it so the card falls back to the definition subtitle.
+    func updateStepNote(nodeID: UUID, note: String) {
+        guard !isReadOnly, let index = workflow.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+        checkpoint()
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        workflow.nodes[index].stepNote = trimmed.isEmpty ? nil : String(trimmed.prefix(500))
+        scheduleSave(immediately: true)
+    }
+
     func cancelConnection() {
         connecting = nil
         connectionHoverPort = nil
@@ -569,6 +708,36 @@ final class WorkflowCanvasViewModel {
         guard let index = workflow.annotations.firstIndex(where: { $0.id == id }) else { return }
         workflow.annotations[index].text = text
         scheduleSave()
+    }
+
+    func setAnnotationConstraint(id: UUID, enabled: Bool, targetNodeIDs: Set<UUID>? = nil, targetGroupIDs: Set<UUID>? = nil) {
+        guard let index = workflow.annotations.firstIndex(where: { $0.id == id }) else { return }
+        checkpoint()
+        workflow.annotations[index].isExecutionConstraint = enabled
+        if let targetNodeIDs {
+            workflow.annotations[index].targetNodeIDs = workflow.nodes.map(\.id).filter { targetNodeIDs.contains($0) }
+        }
+        if let targetGroupIDs {
+            workflow.annotations[index].targetGroupIDs = workflow.groups.map(\.id).filter { targetGroupIDs.contains($0) }
+        }
+        scheduleSave(immediately: true)
+    }
+
+    func deleteGroup(id: UUID) {
+        guard workflow.groups.contains(where: { $0.id == id }) else { return }
+        checkpoint()
+        workflow.groups.removeAll { $0.id == id }
+        workflow.annotations.indices.forEach { index in
+            workflow.annotations[index].targetGroupIDs.removeAll { $0 == id }
+        }
+        scheduleSave(immediately: true)
+    }
+
+    func setGroupBoundary(id: UUID, boundary: WorkflowGroupBoundary) {
+        guard let index = workflow.groups.firstIndex(where: { $0.id == id }) else { return }
+        checkpoint()
+        workflow.groups[index].executionBoundary = boundary
+        scheduleSave(immediately: true)
     }
 
     func selectEdge(_ id: UUID) {
@@ -616,6 +785,7 @@ final class WorkflowCanvasViewModel {
     func finishViewportChange() {
         viewportFinishWorkItem?.cancel()
         viewportFinishWorkItem = nil
+        guard !isReadOnly else { return }
         workflow.viewport.scale = scale
         workflow.viewport.offsetX = Double(offset.width)
         workflow.viewport.offsetY = Double(offset.height)
@@ -695,6 +865,7 @@ final class WorkflowCanvasViewModel {
     }
 
     private func scheduleSave(immediately: Bool = false) {
+        guard !isReadOnly else { return }
         saveWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -717,9 +888,14 @@ enum WorkflowCanvasGeometry {
     static let cullMargin: CGFloat = 200
 
     static func estimatedHeight(_ node: WorkflowNode) -> Double {
-        guard !node.isCollapsed else { return WorkflowCanvasLayout.headerHeight }
+        guard !node.isCollapsed else {
+            return WorkflowCanvasLayout.headerHeight
+                + WorkflowCanvasLayout.stepNoteHeight
+                + WorkflowCanvasLayout.stepInsertHeight
+        }
         let rows = node.inputs.count + node.outputs.count
         return WorkflowCanvasLayout.headerHeight
+            + WorkflowCanvasLayout.stepNoteHeight
             + WorkflowCanvasLayout.verticalPadding
             + CGFloat(rows) * WorkflowCanvasLayout.rowHeight
             + 8

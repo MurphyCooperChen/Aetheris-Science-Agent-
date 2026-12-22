@@ -9,8 +9,14 @@ final class InterfaceSnapshotTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["RESEARCHOS_UI_SNAPSHOT"] == "1" else {
             throw XCTSkip("仅在显式要求生成界面快照时运行")
         }
-        let directory = temporaryDirectory()
-        defer { remove(directory) }
+        let directory: URL
+        if let preserved = ProcessInfo.processInfo.environment["RESEARCHOS_UI_FIXTURE_DIR"], !preserved.isEmpty {
+            directory = URL(fileURLWithPath: preserved, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } else {
+            directory = temporaryDirectory()
+            defer { remove(directory) }
+        }
         let store = WorkspaceStore(storageDirectory: directory)
         let agent = AgentStore(storageDirectory: directory)
         let workflows = WorkflowStore(storageDirectory: directory)
@@ -21,6 +27,14 @@ final class InterfaceSnapshotTests: XCTestCase {
         agent.snapshot.selectedConversationID = conversation.id
         _ = try XCTUnwrap(workflows.createWorkflow(name: "文献证据综述", projectID: project.id))
         store.settings.workspaceName = "催化材料课题"
+
+        // Bind a Mission to the selected conversation so the snapshot covers
+        // the right-side workspace: top-bar continuity and tool-rail placement.
+        let missions = MissionStore(storageDirectory: directory)
+        var mission = ResearchMission(question: "UI 走查 · 右侧工作区布局", projectID: project.id)
+        mission.conversationID = conversation.id
+        mission.status = .succeeded
+        missions.upsert(mission)
 
         let root = directory.appendingPathComponent("CapturedWorkspace", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -80,16 +94,42 @@ final class InterfaceSnapshotTests: XCTestCase {
     }
 
     private func render<V: View>(_ view: V, name: String) throws {
-        let renderer = ImageRenderer(content: view)
-        renderer.scale = 1
-        guard let image = renderer.nsImage,
-              let tiff = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let data = bitmap.representation(using: .png, properties: [:]) else {
+        // ImageRenderer can report a fitting width smaller than the explicit
+        // window frame for environment-rich workspaces. Host in a real
+        // offscreen AppKit window so geometry and appearance match the app.
+        let hosting = NSHostingView(rootView: view)
+        let fitting = hosting.fittingSize
+        let width = max(1, fitting.width)
+        let height = max(1, fitting.height)
+        hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        window.alphaValue = 1
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.orderFrontRegardless()
+        hosting.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        // Let panel/padding transitions finish; capturing mid-animation
+        // produces ghosted double exposures of the top bar and composer.
+        RunLoop.main.run(until: Date().addingTimeInterval(1.0))
+
+        guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+            window.orderOut(nil)
             throw NSError(domain: "Snapshot", code: 1)
         }
+        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else {
+            window.orderOut(nil)
+            throw NSError(domain: "Snapshot", code: 1)
+        }
+        window.orderOut(nil)
         let url = URL(fileURLWithPath: "/tmp/researchos-verify/\(name).png")
         try data.write(to: url)
-        print("UI_SNAPSHOT=\(url.path)")
+        print("UI_SNAPSHOT=\(url.path) size=\(Int(width))x\(Int(height))")
     }
 }

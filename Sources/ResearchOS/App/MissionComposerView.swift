@@ -110,7 +110,8 @@ struct MissionComposerView: View {
     }
 }
 
-/// 目标提交后的唯一确认步骤：选择最终交付物，不重复询问授权与预算。
+// 旧的“选择交付物”整页确认已下线：交付格式由用户提示词决定。
+// 该类型保留给旧快照/测试引用，不再出现在任何导航路径。
 struct GoalDeliveryConfirmationView: View {
     let question: String
     @Binding var selection: MissionDeliverableSelection
@@ -387,6 +388,7 @@ private struct MissionOverviewSections: View {
                 .padding(10)
                 .background(CodexTheme.subtleFill, in: RoundedRectangle(cornerRadius: 8))
             }
+            MissionTokenUsageCard(usage: mission.usage)
             if !attention.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("需要关注").font(.system(size: 9, weight: .semibold)).foregroundStyle(CodexTheme.orange)
@@ -412,6 +414,60 @@ private struct MissionOverviewSections: View {
             Text("最近动态").font(.system(size: 9, weight: .semibold)).foregroundStyle(CodexTheme.tertiary)
             MissionActivityList(events: Array(mission.events.suffix(4)))
         }
+    }
+}
+
+private struct MissionTokenUsageCard: View {
+    let usage: MissionUsage
+
+    private func compact(_ value: Int) -> String {
+        if value >= 1_000_000 {
+            return String(format: "%.1fM", Double(value) / 1_000_000)
+        }
+        if value >= 10_000 {
+            return String(format: "%.1fK", Double(value) / 1_000)
+        }
+        return value.formatted()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Label("Tokens 累计", systemImage: "number")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(CodexTheme.tertiary)
+                Spacer()
+                Text("估算")
+                    .font(.system(size: 8, weight: .medium))
+                    .foregroundStyle(CodexTheme.tertiary)
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .background(CodexTheme.faintFill, in: Capsule())
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text("≈\(compact(usage.estimatedTotalTokens))")
+                    .font(.system(size: 17, weight: .semibold, design: .rounded))
+                    .foregroundStyle(CodexTheme.text)
+                Text("tokens")
+                    .font(.system(size: 9))
+                    .foregroundStyle(CodexTheme.tertiary)
+                Spacer()
+                Text("\(usage.modelCalls) 次调用")
+                    .font(.system(size: 8.5, design: .monospaced))
+                    .foregroundStyle(CodexTheme.secondary)
+            }
+            Text("输入 ≈\(compact(usage.estimatedInputTokens)) · 输出 ≈\(compact(usage.estimatedOutputTokens))")
+                .font(.system(size: 8.5, design: .monospaced))
+                .foregroundStyle(CodexTheme.secondary)
+            Text("按约 3 字符/token 估算，仅用于观察任务量级；真实用量以服务商返回为准。")
+                .font(.system(size: 8))
+                .foregroundStyle(CodexTheme.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(CodexTheme.subtleFill, in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Tokens 累计估算，输入约 \(usage.estimatedInputTokens)，输出约 \(usage.estimatedOutputTokens)，模型调用 \(usage.modelCalls) 次")
     }
 }
 

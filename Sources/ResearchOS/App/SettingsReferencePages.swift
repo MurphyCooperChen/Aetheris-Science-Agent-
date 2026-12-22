@@ -1,5 +1,7 @@
 import SwiftUI
 import AppKit
+import ApplicationServices
+import CoreGraphics
 import CryptoKit
 
 /// Shared Qoder-inspired row primitives. Every non-executable control carries
@@ -180,7 +182,7 @@ struct SettingsRow<Accessory: View>: View {
                             SettingsBadge(text: badge, kind: badge == "New" ? .new : .beta)
                         }
                         if availability == .unavailable {
-                            Text("即将开放")
+                            Text("当前不可用")
                                 .font(.system(size: 9, weight: .medium))
                                 .foregroundStyle(CodexTheme.tertiary)
                                 .padding(.horizontal, 6)
@@ -217,7 +219,7 @@ struct SettingsRow<Accessory: View>: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityHint(availability == .unavailable ? (reason ?? "该功能尚未接入。") : "")
+        .accessibilityHint(availability == .unavailable ? (reason ?? "当前版本不支持该能力。") : "")
         .help(reason ?? "")
     }
 }
@@ -335,7 +337,7 @@ struct SettingsUnavailableButton: View {
             .controlSize(.small)
             .disabled(true)
             .help(reason)
-            .accessibilityLabel("\(title)（即将开放）")
+            .accessibilityLabel("\(title)（当前不可用：\(reason)）")
     }
 }
 
@@ -411,8 +413,21 @@ enum SettingsDiagnostics {
     }
 
     static func openNotificationSettings() {
-        let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings")!
-        NSWorkspace.shared.open(url)
+        openSystemSettings("com.apple.Notifications-Settings")
+    }
+
+    static func openPrivacySettings(_ pane: String) {
+        openSystemSettings("com.apple.preference.security?Privacy_\(pane)")
+    }
+
+    private static func openSystemSettings(_ destination: String) {
+        let candidates = [
+            "x-apple.systempreferences:\(destination)",
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(destination)",
+        ]
+        for value in candidates {
+            if let url = URL(string: value), NSWorkspace.shared.open(url) { return }
+        }
     }
 
     static func reveal(_ url: URL) {

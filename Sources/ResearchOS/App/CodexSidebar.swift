@@ -1,6 +1,55 @@
 import SwiftUI
 import AppKit
 
+enum SidebarListGroup: Hashable {
+    case workflows, papers, missions, looseConversations
+    case projectConversations(UUID)
+
+    static let limit = 12
+
+    var title: String {
+        switch self {
+        case .workflows: "工作流"
+        case .papers: "论文"
+        case .missions: "任务"
+        case .looseConversations, .projectConversations: "对话"
+        }
+    }
+
+    var accessibilityID: String {
+        switch self {
+        case .workflows: "workflows"
+        case .papers: "papers"
+        case .missions: "missions"
+        case .looseConversations: "loose-conversations"
+        case .projectConversations(let id): "project-\(id.uuidString)"
+        }
+    }
+}
+
+struct SidebarListExpansionButton: View {
+    let group: SidebarListGroup
+    let total: Int
+    let expanded: Bool
+    let action: () -> Void
+
+    var body: some View {
+        if total > SidebarListGroup.limit {
+            Button(action: action) {
+                Text(expanded ? "收起\(group.title)列表" : "查看全部 \(total) 个\(group.title)")
+                    .font(.system(size: 9))
+                    .foregroundStyle(CodexTheme.accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(minHeight: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, 20)
+            .accessibilityIdentifier("sidebar.showAll.\(group.accessibilityID)")
+        }
+    }
+}
+
 struct CodexSidebar: View {
     @Environment(WorkspaceStore.self) private var store
     @Environment(AgentStore.self) private var agentStore
@@ -8,6 +57,7 @@ struct CodexSidebar: View {
     @AppStorage("AetherisAccountDisplayName") private var localAccountName = "本地研究者"
     @State private var showingLogoutConfirmation = false
     @State private var showingReportCopied = false
+    @State private var expandedLists: Set<SidebarListGroup> = []
 
     @Binding var selectedProjectID: UUID?
     @Binding var mainMode: CodexMainMode
@@ -44,6 +94,10 @@ struct CodexSidebar: View {
     let onNewTask: (UUID) -> Void
     let onRenameProject: (UUID) -> Void
     let onDeleteProject: (UUID) -> Void
+    var onShowFiles: () -> Void = {}
+    var onShowRoadmap: () -> Void = {}
+    var onHideSidebar: () -> Void = {}
+    var onQuit: () -> Void = { NSApp.terminate(nil) }
 
     /// Current workspace call order: papers before project bindings.
     init(
@@ -81,7 +135,11 @@ struct CodexSidebar: View {
         onDuplicateWorkflow: @escaping (UUID) -> Void,
         onNewTask: @escaping (UUID) -> Void,
         onRenameProject: @escaping (UUID) -> Void,
-        onDeleteProject: @escaping (UUID) -> Void
+        onDeleteProject: @escaping (UUID) -> Void,
+        onShowFiles: @escaping () -> Void = {},
+        onShowRoadmap: @escaping () -> Void = {},
+        onHideSidebar: @escaping () -> Void = {},
+        onQuit: @escaping () -> Void = { NSApp.terminate(nil) }
     ) {
         self.cloudAccount = cloudAccount
         self.papers = papers
@@ -118,6 +176,10 @@ struct CodexSidebar: View {
         self.onNewTask = onNewTask
         self.onRenameProject = onRenameProject
         self.onDeleteProject = onDeleteProject
+        self.onShowFiles = onShowFiles
+        self.onShowRoadmap = onShowRoadmap
+        self.onHideSidebar = onHideSidebar
+        self.onQuit = onQuit
     }
 
     /// Legacy call order retained for older pre-paper workspace call sites.
@@ -156,7 +218,11 @@ struct CodexSidebar: View {
         onDuplicateWorkflow: @escaping (UUID) -> Void,
         onNewTask: @escaping (UUID) -> Void,
         onRenameProject: @escaping (UUID) -> Void,
-        onDeleteProject: @escaping (UUID) -> Void
+        onDeleteProject: @escaping (UUID) -> Void,
+        onShowFiles: @escaping () -> Void = {},
+        onShowRoadmap: @escaping () -> Void = {},
+        onHideSidebar: @escaping () -> Void = {},
+        onQuit: @escaping () -> Void = { NSApp.terminate(nil) }
     ) {
         self.init(
             cloudAccount: cloudAccount,
@@ -193,7 +259,11 @@ struct CodexSidebar: View {
             onDuplicateWorkflow: onDuplicateWorkflow,
             onNewTask: onNewTask,
             onRenameProject: onRenameProject,
-            onDeleteProject: onDeleteProject
+            onDeleteProject: onDeleteProject,
+            onShowFiles: onShowFiles,
+            onShowRoadmap: onShowRoadmap,
+            onHideSidebar: onHideSidebar,
+            onQuit: onQuit
         )
     }
 
@@ -218,25 +288,33 @@ struct CodexSidebar: View {
                     .buttonStyle(CodexSidebarButtonStyle())
                     .codexSidebarRow(compact: store.settings.density == .compact)
 
-                    Button { showingWorkflowUnavailable = true } label: {
-                        Label("插件", systemImage: "puzzlepiece.extension")
+                    Button(action: onShowFiles) {
+                        Label("资料与文件", systemImage: "folder")
                             .labelStyle(CodexSidebarLabel())
                     }
                     .buttonStyle(CodexSidebarButtonStyle())
                     .codexSidebarRow(compact: store.settings.density == .compact)
-                    .help("MCP 与学科插件将在后续版本开放；点击查看边界")
+                    .accessibilityIdentifier("sidebar.files")
+                    .help("预览已导入的 PDF、数据和本轮产物；不改变资料归属")
 
-                    Button { showingWorkflowUnavailable = true } label: {
+                    Button(action: onShowRoadmap) {
+                        Label("插件与 MCP", systemImage: "puzzlepiece.extension")
+                            .labelStyle(CodexSidebarLabel())
+                    }
+                    .buttonStyle(CodexSidebarButtonStyle())
+                    .codexSidebarRow(compact: store.settings.density == .compact)
+                    .help("查看当前是否支持插件、MCP 与学科工具")
+
+                    Button(action: onShowRoadmap) {
                         HStack(spacing: 9) {
                             Image(systemName: "clock.arrow.circlepath").frame(width: 16)
                             Text("自动化")
                             Spacer()
-                            Text("即将开放").font(.system(size: 9)).foregroundStyle(CodexTheme.tertiary)
                         }
                     }
                     .buttonStyle(CodexSidebarButtonStyle())
                     .codexSidebarRow(compact: store.settings.density == .compact)
-                    .help("定时与自动规划尚未开放；点击查看能力边界")
+                    .help("查看定时任务与自动规划的当前支持范围")
 
                     Button {
                         showingWorkflowTemplates = true
@@ -292,7 +370,7 @@ struct CodexSidebar: View {
                         }
                     }
 
-                    ForEach(workflows.prefix(8)) { workflow in
+                    ForEach(expandedLists.contains(.workflows) ? workflows : Array(workflows.prefix(SidebarListGroup.limit))) { workflow in
                         HStack(spacing: 0) {
                             Button { onSelectWorkflow(workflow.id) } label: {
                                 HStack(spacing: 7) {
@@ -320,6 +398,9 @@ struct CodexSidebar: View {
                         .codexSidebarRow(selected: selectedWorkflowID == workflow.id && mainMode != .chat, depth: 19, compact: store.settings.density == .compact)
                         .contextMenu { workflowMenu(workflow) }
                     }
+                    SidebarListExpansionButton(group: .workflows, total: workflows.count, expanded: expandedLists.contains(.workflows)) {
+                        toggleList(.workflows)
+                    }
 
                     Text("SCI 论文")
                         .codexSectionLabel()
@@ -334,7 +415,7 @@ struct CodexSidebar: View {
                     .codexSidebarRow(depth: 19, compact: store.settings.density == .compact)
                     .accessibilityLabel("新建论文全流程")
                     .accessibilityIdentifier("paper.new")
-                    ForEach(papers.prefix(12)) { paper in
+                    ForEach(expandedLists.contains(.papers) ? papers : Array(papers.prefix(SidebarListGroup.limit))) { paper in
                         Button { onSelectPaper(paper.id) } label: {
                             HStack(spacing: 7) {
                                 Circle()
@@ -348,6 +429,9 @@ struct CodexSidebar: View {
                         .codexSidebarRow(selected: selectedPaperID == paper.id, depth: 19, compact: store.settings.density == .compact)
                         .help("\(paper.currentStage.title) · \(paper.artifacts.count) 个版本")
                     }
+                    SidebarListExpansionButton(group: .papers, total: papers.count, expanded: expandedLists.contains(.papers)) {
+                        toggleList(.papers)
+                    }
 
                     if !missions.isEmpty {
                         Text("研究任务")
@@ -355,7 +439,7 @@ struct CodexSidebar: View {
                             .padding(.leading, 9)
                             .padding(.top, 15)
                             .padding(.bottom, 5)
-                        ForEach(missions.prefix(12)) { mission in
+                        ForEach(expandedLists.contains(.missions) ? missions : Array(missions.prefix(SidebarListGroup.limit))) { mission in
                             Button { onSelectMission(mission.id) } label: {
                                 HStack(spacing: 7) {
                                     Circle()
@@ -368,6 +452,9 @@ struct CodexSidebar: View {
                             .buttonStyle(CodexSidebarButtonStyle())
                             .codexSidebarRow(selected: selectedMissionID == mission.id, depth: 19, compact: store.settings.density == .compact)
                             .help(mission.question)
+                        }
+                        SidebarListExpansionButton(group: .missions, total: missions.count, expanded: expandedLists.contains(.missions)) {
+                            toggleList(.missions)
                         }
                     }
 
@@ -397,8 +484,11 @@ struct CodexSidebar: View {
                             .padding(.leading, 9)
                             .padding(.top, 15)
                             .padding(.bottom, 5)
-                        ForEach(looseConversations.prefix(8)) { conversation in
+                        ForEach(expandedLists.contains(.looseConversations) ? looseConversations : Array(looseConversations.prefix(SidebarListGroup.limit))) { conversation in
                             conversationRow(conversation)
+                        }
+                        SidebarListExpansionButton(group: .looseConversations, total: looseConversations.count, expanded: expandedLists.contains(.looseConversations)) {
+                            toggleList(.looseConversations)
                         }
                     }
                 }
@@ -413,6 +503,14 @@ struct CodexSidebar: View {
         .background(CodexTheme.sidebar.opacity(0.88))
     }
 
+    private func toggleList(_ group: SidebarListGroup) {
+        if expandedLists.contains(group) {
+            expandedLists.remove(group)
+        } else {
+            expandedLists.insert(group)
+        }
+    }
+
     private var accountPresentation: AccountPresentation {
         AccountPresentation.make(
             user: cloudAccount?.isSignedIn == true ? cloudAccount?.user : nil,
@@ -425,19 +523,19 @@ struct CodexSidebar: View {
     private var accountFooter: some View {
         VStack(spacing: 5) {
             Divider().overlay(CodexTheme.border)
+            HStack(spacing: 6) {
+                CodexIconButton(systemImage: "sidebar.leading", help: "隐藏左侧栏（⌃⌘S）", action: onHideSidebar)
+                    .accessibilityLabel("隐藏左侧栏")
+                Spacer()
+                CodexIconButton(systemImage: "power", help: "退出 Aetheris（⌘Q）", action: onQuit)
+                    .accessibilityLabel("退出 Aetheris")
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 2)
             Menu {
                 accountIdentitySection
                 Divider()
-                Button {} label: { Label("升级权益（尚未开放）", systemImage: "sparkles") }
-                    .disabled(true)
-                Button {} label: { Label("每日签到（即将开放）", systemImage: "calendar") }
-                    .disabled(true)
-                Button {} label: { Label("邀请好友（即将开放）", systemImage: "gift") }
-                    .disabled(true)
-                Divider()
                 openSettingsButton(.profile, title: "我的账户", symbol: "person.crop.circle")
-                Button {} label: { Label("消息（即将开放）", systemImage: "bell") }
-                    .disabled(true)
                 Divider()
                 openSettingsButton(.appearance, title: "语言：简体中文", symbol: "globe")
                 Menu {
@@ -455,8 +553,6 @@ struct CodexSidebar: View {
                 } label: {
                     Label("主题：\(store.settings.appearance.rawValue)", systemImage: "moon")
                 }
-                Button {} label: { Label("显示宠物（即将开放）", systemImage: "face.smiling") }
-                    .disabled(true)
                 openSettingsButton(.general, title: "设置", symbol: "gearshape", shortcut: "⌘,")
                 Button { copyDiagnostics() } label: {
                     Label("报告问题：复制脱敏诊断", systemImage: "questionmark.circle")
@@ -467,7 +563,17 @@ struct CodexSidebar: View {
                 } label: {
                     Label("项目 / 文献 / 数据", systemImage: "square.grid.2x2")
                 }
+                Button(action: onShowRoadmap) {
+                    Label("能力路线图", systemImage: "map")
+                }
                 openSettingsButton(.workspace, title: "工作区：\(store.settings.workspaceName)", symbol: "folder.badge.gearshape")
+                Divider()
+                Button(action: onHideSidebar) {
+                    Label("隐藏侧栏", systemImage: "sidebar.leading")
+                }
+                Button(action: onQuit) {
+                    Label("退出 Aetheris", systemImage: "power")
+                }
                 if accountPresentation.canLogout, cloudAccount != nil {
                     Button("退出登录", role: .destructive) { showingLogoutConfirmation = true }
                 }
@@ -505,7 +611,7 @@ struct CodexSidebar: View {
                             .padding(.horizontal, 7)
                             .frame(height: 20)
                             .overlay { Capsule().stroke(CodexTheme.border) }
-                            .help("真实云端积分")
+                            .help("云端真实积分（服务端余额，不是本地估算）")
                     }
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 7))
@@ -624,8 +730,22 @@ struct CodexSidebar: View {
                     .padding(.leading, 31)
                     .frame(height: 25)
             } else {
-                ForEach(conversations.prefix(12)) { conversation in
+                let expanded = expandedLists.contains(.projectConversations(project.id))
+                ForEach(expanded ? conversations : Array(conversations.prefix(SidebarListGroup.limit))) { conversation in
                     conversationRow(conversation)
+                }
+                if conversations.count > SidebarListGroup.limit {
+                    Button {
+                        toggleList(.projectConversations(project.id))
+                    } label: {
+                        Text(expanded ? "收起对话列表" : "查看全部 \(conversations.count) 个对话")
+                            .font(.system(size: 9))
+                            .foregroundStyle(CodexTheme.accent)
+                            .frame(minHeight: 26)
+                            .padding(.leading, 31)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sidebar.showAll.project.\(project.id.uuidString)")
                 }
             }
             Button {

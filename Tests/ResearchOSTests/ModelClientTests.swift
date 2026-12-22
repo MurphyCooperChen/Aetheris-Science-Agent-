@@ -53,6 +53,58 @@ final class ModelClientTests: XCTestCase {
         XCTAssertEqual(ModelServicePreset.custom(for: .anthropic), .customAnthropic)
     }
 
+    func testCloudRelayAllowsAnonymousConnectionAndModelDiscovery() async throws {
+        let profile = ModelProfile(
+            name: "MiMo",
+            provider: .aetherisCloud,
+            baseURL: ModelProvider.aetherisCloud.defaultBaseURL,
+            modelID: "mimo-v2.6-flash"
+        )
+        StubURLProtocol.responseBody = Data("""
+        {"choices":[{"message":{"role":"assistant","content":"ok"}}]}
+        """.utf8)
+
+        try await ModelConnectionTester.testConnection(
+            profile: profile, apiKey: "", session: session
+        )
+        XCTAssertEqual(StubURLProtocol.requests.count, 1)
+        XCTAssertNil(StubURLProtocol.requests[0].value(forHTTPHeaderField: "Authorization"))
+
+        StubURLProtocol.responseBody = Data("""
+        {"data":[{"id":"mimo-v2.6-flash"},{"id":"deepseek-flash"}]}
+        """.utf8)
+        let ids = try await ModelConnectionTester.fetchModelIDs(
+            profile: profile, apiKey: "", session: session
+        )
+        XCTAssertEqual(ids, ["deepseek-flash", "mimo-v2.6-flash"])
+        XCTAssertEqual(StubURLProtocol.requests.count, 2)
+        XCTAssertEqual(
+            StubURLProtocol.requests[1].url?.absoluteString,
+            "https://aetheris-api.pages.dev/v1/models"
+        )
+    }
+
+    func testNonCloudRemoteProviderStillRequiresKey() async {
+        let profile = ModelProfile(
+            name: "DeepSeek Direct",
+            provider: .openAICompatible,
+            baseURL: "https://api.deepseek.com/v1",
+            modelID: "deepseek-chat"
+        )
+        do {
+            try await ModelConnectionTester.testConnection(
+                profile: profile, apiKey: "", session: session
+            )
+            XCTFail("直连远程服务商空 Key 应继续被拦截")
+        } catch let error as AgentModelError {
+            guard case .missingAPIKey = error else {
+                return XCTFail("应为 missingAPIKey，实际 \(error)")
+            }
+        } catch {
+            XCTFail("错误类型不符：\(error)")
+        }
+    }
+
     func testDeepSeekThinkingAndToolReasoningPayload() throws {
         var profile = ModelProfile(
             name: "DeepSeek V4 Pro", provider: .aetherisCloud,

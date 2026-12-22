@@ -374,6 +374,7 @@ enum ResearchApprovalKind: String, Equatable {
     case datasetAnalysis
     case chemistry
     case literatureSearch
+    case webSearch
     case fileWrite
     case command
 }
@@ -397,8 +398,13 @@ struct PendingApproval: Identifiable, Equatable {
     var note: ProposedNote?
     var action: ResearchApprovalAction?
     var workspaceProposal: AgentWorkspaceToolProposal?
+    var memoryProposal: AgentMemoryProposal?
+    var canvasProposal: AgentCanvasProposal?
     var requiresDangerousConfirmation = false
     var isExpanded = false
+    /// 新循环（Codex）审批的完整审阅文本（命令/diff/记忆内容）；
+    /// 非空时审批卡提供"审阅完整内容"展开（Review P1-5）。
+    var reviewText: String?
 
     var kind: ResearchApprovalKind { action?.kind ?? .note }
     var noteTitle: String { note?.title ?? displayTitle }

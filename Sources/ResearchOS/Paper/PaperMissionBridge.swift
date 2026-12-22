@@ -36,6 +36,7 @@ enum PaperMissionBridge {
     /// Imports only newly seen Mission artifacts. Mission success never
     /// approves a gate; versions remain candidates for human review.
     static func sync(mission: ResearchMission, into paper: inout ResearchPaper) -> Int {
+        guard !paper.isReadOnlyPublished else { return 0 }
         let tasks = Dictionary(uniqueKeysWithValues: mission.tasks.map { ($0.id, $0) })
         var imported = 0
         for artifact in mission.artifacts {
@@ -74,6 +75,12 @@ enum PaperMissionBridge {
                     paper.stageRecords[stageIndex].nodeProgress[nodeID] = progress
                 }
             }
+        }
+        for index in paper.supplementRequests.indices
+        where paper.supplementRequests[index].missionID == mission.id
+            && mission.status == .succeeded
+            && paper.supplementRequests[index].status != "resultsRecorded" {
+            paper.supplementRequests[index].status = "resultsReady"
         }
         if imported > 0 {
             paper.auditEvents.append(PaperAuditEvent(

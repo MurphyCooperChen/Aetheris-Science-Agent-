@@ -5,6 +5,9 @@ enum CloudSessionState: Equatable {
     case signedOut
     case restoring
     case signedIn
+    /// Network, clock, disk or Keychain failure without proof that the
+    /// session was revoked. Existing credentials are retained.
+    case unavailable(String)
     case needsReauthentication(String)
 }
 
@@ -72,6 +75,7 @@ final class CloudSessionCoordinator {
     }
 
     var isSignedIn: Bool { user != nil && credentials?.compatibilityAccessToken != nil }
+
     var credits: Int { user?.credits ?? 0 }
     var currentDeviceID: String? { identity?.deviceID.uuidString.lowercased() }
 
@@ -107,9 +111,7 @@ final class CloudSessionCoordinator {
                 signOutLocally(deleteIdentity: true)
             } else {
                 lastError = SecurityRedactor.redact(error.localizedDescription)
-                state = user == nil
-                    ? .needsReauthentication(lastError ?? "")
-                    : .signedIn
+                state = .unavailable(lastError ?? "")
             }
         } catch CloudSessionStoreError.legacyPlaintextPresent {
             lastError = "旧会话格式需要迁移，但当前文件无法识别。请重新登录；不会自动删除原文件。"
@@ -117,11 +119,7 @@ final class CloudSessionCoordinator {
         } catch {
             // Disk/Keychain/network failures are not proof of revocation.
             lastError = SecurityRedactor.redact(error.localizedDescription)
-            if user != nil {
-                state = .signedIn
-            } else {
-                state = .needsReauthentication(lastError ?? "")
-            }
+            state = .unavailable(lastError ?? "")
         }
     }
 
@@ -234,6 +232,16 @@ final class CloudSessionCoordinator {
     // MARK: Access tokens / single-flight refresh
 
     func validAccessToken() async throws -> String {
+        // 启动时 restore() 可能尚未完成；模型调用（尤其 Mission 路由器）
+        // 不能因此把磁盘上仍有效的会话误判成未登录。这里只做本地读取，
+        // 不触发 fetchMe；需要刷新时再走单飞刷新。
+        if credentials == nil {
+            if let legacy = try? sessions.migrateLegacyIfNeeded() {
+                credentials = legacy
+            } else {
+                credentials = try? sessions.read()
+            }
+        }
         if let token = credentials?.accessToken {
             if let expires = credentials?.accessExpiresAt, expires.timeIntervalSinceNow <= 30 {
                 return try await refreshingAccessToken()

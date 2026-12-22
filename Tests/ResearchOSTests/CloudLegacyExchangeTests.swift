@@ -96,8 +96,8 @@ final class CloudLegacyExchangeTests: XCTestCase {
 
         await coordinator.restore()
 
-        guard case .needsReauthentication = coordinator.state else {
-            return XCTFail("Expected retryable restore state, got \(coordinator.state)")
+        guard case .unavailable = coordinator.state else {
+            return XCTFail("Expected retryable unavailable state, got \(coordinator.state)")
         }
         XCTAssertNil(coordinator.user)
         let stored = try XCTUnwrap(sessions.read())

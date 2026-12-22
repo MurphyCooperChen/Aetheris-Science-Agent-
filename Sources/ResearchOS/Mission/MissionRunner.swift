@@ -21,6 +21,8 @@ final class MissionRunner {
     private var browserApprovalDecisions: [UUID: Bool] = [:]
     private var directoryBaselines: [UUID: [String: MissionFileFingerprint]] = [:]
     private var activeTurnIDs: [UUID: UUID?] = [:]
+    private var activeRunIDs: [UUID: UUID] = [:]
+    private var runArtifactSnapshots: [UUID: [UUID: String]] = [:]
     private let countedSkillStatuses: Set<WorkflowNodeStatus> = [.succeeded, .failed, .skipped, .cancelled, .interrupted]
 
     var latestNodeContextPacket: AgentContextPacket? {
@@ -45,9 +47,20 @@ final class MissionRunner {
         guard var mission = store.mission(id: missionID) else { return }
         activeMissionID = missionID
         lastError = nil
+        let missionRunID = UUID()
+        activeRunIDs[missionID] = missionRunID
+        mission.lastRunID = missionRunID
+        mission.lastResultMessageID = nil
         mission.status = .running
         store.upsert(mission)
         if let directory = try? store.directory(for: mission) {
+            let snapshots = MissionArtifactVersioning.beginRunSnapshots(
+                mission: &mission,
+                directory: directory,
+                runID: missionRunID
+            )
+            runArtifactSnapshots[missionID] = snapshots
+            store.upsert(mission)
             directoryBaselines[missionID] = MissionArtifactLibrary.snapshot(directory: directory)
             let conversation = mission.conversationID.flatMap { id in
                 agentStore.snapshot.conversations.first { $0.id == id }
@@ -64,7 +77,11 @@ final class MissionRunner {
                 await self.plan(&mission)
             }
             guard !Task.isCancelled, var current = self.store.mission(id: missionID), !current.tasks.isEmpty else {
-                if self.store.mission(id: missionID)?.status == .planning {
+                if Task.isCancelled, var stopped = self.store.mission(id: missionID) {
+                    stopped.status = .cancelled
+                    stopped.finishedAt = Date()
+                    self.store.upsert(stopped)
+                } else if self.store.mission(id: missionID)?.status == .planning {
                     self.store.appendEvent("plan_empty", title: "未生成任务图", detail: "请手动添加任务后运行", taskID: nil, to: missionID)
                 }
                 self.activeMissionID = nil
@@ -92,8 +109,26 @@ final class MissionRunner {
         task = Task { [weak self] in
             guard let self, var mission = self.store.mission(id: missionID) else { return }
             await self.plan(&mission)
+            // stop() may have written .cancelled while planning finished on a
+            // stale local copy; never let the plan result resurrect the run.
+            if Task.isCancelled, var stopped = self.store.mission(id: missionID) {
+                stopped.status = .cancelled
+                stopped.finishedAt = Date()
+                self.store.upsert(stopped)
+            }
             self.activeMissionID = nil
         }
+    }
+
+    /// Planning results must not overwrite a stop that landed while the model
+    /// call was in flight (stop() writes .cancelled directly to the store).
+    private func upsertPlanningResult(_ mission: inout ResearchMission) {
+        if Task.isCancelled {
+            mission.status = .cancelled
+            mission.finishedAt = Date()
+            mission.pauseReason = .userPaused
+        }
+        store.upsert(mission)
     }
 
     private func plan(_ mission: inout ResearchMission) async {
@@ -109,7 +144,7 @@ final class MissionRunner {
         )
         let planningTask = MissionTask(title: "规划", kind: .plan, instruction: mission.question)
         do {
-            let selected = try router.client(for: planningTask)
+            let selected = try await router.client(for: planningTask)
             let context = AgentContext(projectID: mission.projectID, paperIDs: mission.paperIDs, datasetIDs: mission.datasetIDs)
             let packet = AgentContextBuilder.make(
                 context: context, prompt: mission.question, store: workspace,
@@ -132,7 +167,7 @@ final class MissionRunner {
                 mission.status = .ready
                 mission.pauseReason = .missingInput
                 mission.pauseMessage = "规划结果无法解析。已保留问题，请手动添加任务或重新规划。"
-                store.upsert(mission)
+                upsertPlanningResult(&mission)
                 return
             }
             let filteredTasks = MissionGraphBuilder.filtering(draft.tasks, deliverables: mission.deliverables)
@@ -143,15 +178,28 @@ final class MissionRunner {
                 mission.status = .ready
                 mission.pauseReason = .missingInput
                 mission.pauseMessage = issues.map(\.message).joined(separator: "；")
-                store.upsert(mission)
+                upsertPlanningResult(&mission)
                 return
             }
             mission.status = .ready
             mission.pauseReason = nil
             mission.pauseMessage = nil
-            store.upsert(mission)
+            upsertPlanningResult(&mission)
+            guard !Task.isCancelled else { return }
             store.appendEvent("plan_created", title: "已生成 \(plannedTasks.count) 个研究任务", detail: plannedTasks.map(\.title).joined(separator: " → "), taskID: nil, to: mission.id)
+        } catch is CancellationError {
+            mission.status = .cancelled
+            mission.finishedAt = Date()
+            mission.pauseReason = .userPaused
+            mission.pauseMessage = "规划已停止；已保留问题和已有文件。"
+            store.upsert(mission)
         } catch {
+            if Task.isCancelled {
+                mission.status = .cancelled
+                mission.finishedAt = Date()
+                store.upsert(mission)
+                return
+            }
             mission.status = .failed
             mission.pauseMessage = ModelErrorSanitizer.displayMessage(for: error)
             store.upsert(mission)
@@ -183,7 +231,7 @@ final class MissionRunner {
         execution.missionCodeExecutionAllowed = mission.authorization.executeCode
         execution.missionAuthorization = { kind in
             switch kind {
-            case .literatureSearch: mission.authorization.literatureSearch
+            case .literatureSearch, .webSearch: mission.authorization.literatureSearch
             case .note: mission.authorization.writeNotes
             case .datasetAnalysis, .chemistry: mission.authorization.existingDataAnalysis || mission.authorization.executeCode
             case .readFile: false
@@ -192,6 +240,7 @@ final class MissionRunner {
         }
         execution.autoApproveMissionOperations = true
         execution.missionClientProvider = { [weak self] node in
+            // 异步：云端模型需要在每次调用前读取/刷新账户会话令牌。
             guard let self else { throw WorkflowExecutionError.noModel }
             let kind = MissionTaskKind(alias: node.kind == "mission_code" ? "code" : (node.kind == "mission_evidence" ? "evidence_synthesis" : (["mission_export", "mission_manifest", "mission_archive"].contains(node.kind) ? "report" : "writing")))
             var task = MissionTask(title: node.title, kind: kind, instruction: "")
@@ -201,7 +250,7 @@ final class MissionRunner {
                 preferredProfileID: self.agentStore.snapshot.selectedProfileID,
                 routingPolicy: self.workspace.settings.modelRoutingPolicy
             )
-            let selected = try router.client(for: task)
+            let selected = try await router.client(for: task)
             return BudgetGuardedClient(
                 wrapping: selected.client,
                 beforeCall: { [weak self] in
@@ -370,8 +419,10 @@ final class MissionRunner {
     }
 
     private func register(files: [WorkflowFileRef], taskID: UUID?, into mission: inout ResearchMission) {
-        // 同一相对路径只登记一次；后续不同阶段再次引用时保留首次归属。
-        var registered = Set(mission.artifacts.map(\.relativePath))
+        // 同一 run 内同一路径只登记一次；新 run 可产生同一文件的新归属，
+        // 历史产物继续保留给旧回执。
+        let runID = activeRunIDs[mission.id]
+        var registered = Set(mission.artifacts.filter { $0.missionRunID == runID }.map(\.relativePath))
         let directory = try? store.directory(for: mission)
         for file in files where !file.relativePath.isEmpty {
             let key = file.relativePath
@@ -392,12 +443,14 @@ final class MissionRunner {
                 relativePath: file.relativePath,
                 kind: URL(fileURLWithPath: file.fileName).pathExtension.lowercased(),
                 taskID: taskID,
+                missionRunID: runID,
                 size: size,
                 sha256: sha,
                 conversationID: mission.conversationID,
                 sourceTurnID: activeTurnIDs[mission.id] ?? nil,
                 isPrimary: MissionArtifactLibrary.isPrimary(relativePath: file.relativePath, category: category),
-                category: category
+                category: category,
+                logicalPath: file.relativePath
             ))
             registered.insert(key)
         }
@@ -433,6 +486,15 @@ final class MissionRunner {
             mission.pauseMessage = failed?.errorSummary ?? run.error ?? "任务失败"
         }
         reconcileUnregisteredFiles(into: &mission)
+        if let directory = try? store.directory(for: mission),
+           let snapshots = runArtifactSnapshots[mission.id] {
+            MissionArtifactVersioning.finishRunSnapshots(
+                mission: &mission,
+                directory: directory,
+                snapshots: snapshots
+            )
+            runArtifactSnapshots[mission.id] = nil
+        }
         if mission.events.count > 2_000 { mission.events.removeFirst(mission.events.count - 2_000) }
         // sync 在状态无变化时会提前返回；终态必须强制保存一次，避免 completed 事件丢失。
         store.upsert(mission)
@@ -451,7 +513,8 @@ final class MissionRunner {
             baseline: baseline,
             existing: mission.artifacts,
             conversationID: mission.conversationID,
-            sourceTurnID: activeTurnIDs[mission.id] ?? nil
+            sourceTurnID: activeTurnIDs[mission.id] ?? nil,
+            missionRunID: activeRunIDs[mission.id]
         )
         guard !added.isEmpty else { return }
         mission.artifacts.append(contentsOf: added)
@@ -467,26 +530,31 @@ final class MissionRunner {
     private func postMissionResultToConversation(_ mission: ResearchMission) {
         guard let conversationID = mission.conversationID,
               var conversation = agentStore.snapshot.conversations.first(where: { $0.id == conversationID }) else { return }
-        let marker = String(mission.id.uuidString.prefix(8))
-        let hasPosted = conversation.messages.contains { message in
-            message.role == .assistant && message.content.contains(marker)
-                && (message.content.hasPrefix("任务已完成") || message.content.hasPrefix("任务暂停/失败") || message.content.hasPrefix("任务已停止"))
-        }
-        guard !hasPosted else { return }
+        if let resultID = mission.lastResultMessageID,
+           conversation.messages.contains(where: { $0.id == resultID }) { return }
         let text: String
         switch mission.status {
         case .succeeded:
-            text = "任务已完成（\(mission.id.uuidString.prefix(8))）。\n\n证据链与交付文件已保存；本轮产物已列在下方，也可在右侧“文件 → 产物”中查看全部文件。"
+            text = "任务已完成。\n\n证据链与交付文件已保存；本轮产物已列在下方，也可在右侧“文件 → 产物”中查看全部文件。"
         case .failed:
-            text = "任务暂停/失败（\(mission.id.uuidString.prefix(8))）：\(mission.pauseMessage ?? "请在右侧执行动态中查看原因")。\n\n你可以在这里告诉我如何调整，或在右侧点击“继续”。"
+            text = "任务暂停/失败：\(mission.pauseMessage ?? "请在右侧执行动态中查看原因")。\n\n已生成的文件和证据仍保留；可在右侧查看日志与可用的重试操作。"
         case .cancelled:
-            text = "任务已停止（\(mission.id.uuidString.prefix(8))）。已生成的文件与证据仍保留在任务目录。"
+            text = "任务已停止。已生成的文件与证据仍保留在任务目录。"
         default:
             return
         }
-        conversation.messages.append(AgentMessage(role: .assistant, content: text))
+        let result = AgentMessage(role: .assistant, content: text)
+        conversation.messages.append(result)
         conversation.updatedAt = Date()
         agentStore.update(conversation)
+        if var stored = store.mission(id: mission.id) {
+            stored.lastResultMessageID = result.id
+            let runArtifacts = stored.artifacts.filter { $0.missionRunID == stored.lastRunID }
+            for index in stored.artifacts.indices where runArtifacts.contains(where: { $0.id == stored.artifacts[index].id }) {
+                stored.artifacts[index].sourceMessageID = result.id
+            }
+            store.upsert(stored)
+        }
     }
 
     private func requestBrowserApproval(_ request: BrowserApprovalRequest) async -> Bool? {

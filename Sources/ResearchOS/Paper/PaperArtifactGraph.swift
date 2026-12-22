@@ -17,7 +17,15 @@ enum PaperArtifactError: LocalizedError {
 
 @MainActor
 enum PaperArtifactIndex {
+    static func sha256(data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
     static func sha256(of url: URL) throws -> String {
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        if values?.isSymbolicLink == true || values?.isRegularFile != true {
+            throw PaperArtifactError.missingFile(url)
+        }
         guard let stream = InputStream(url: url) else { throw PaperArtifactError.missingFile(url) }
         stream.open()
         defer { stream.close() }
@@ -49,6 +57,7 @@ enum PaperArtifactIndex {
         createdBy: String = "agent",
         freeze: Bool = false
     ) throws -> ArtifactVersion {
+        try PaperLifecycleEngine.ensureMutable(paper)
         let previous = paper.artifacts.filter { $0.role == role && $0.nodeID == nodeID }
         let version = (previous.map(\.version).max() ?? 0) + 1
         var artifact = ArtifactVersion(paperID: paper.id, title: title, role: role, relativePath: relativePath)
@@ -66,6 +75,10 @@ enum PaperArtifactIndex {
             artifact.sha256 = try sha256(of: fileURL)
             let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey])
             artifact.byteCount = values?.fileSize ?? 0
+        }
+        if role == .rawData {
+            artifact.isOriginalReadOnly = true
+            artifact.sourceNodeID = nodeID
         }
         paper.artifacts.append(artifact)
         if let stageIndex = paper.stageRecords.firstIndex(where: { stage in
@@ -92,6 +105,7 @@ enum PaperArtifactIndex {
     }
 
     static func freeze(_ artifactID: UUID, paper: inout ResearchPaper) throws {
+        try PaperLifecycleEngine.ensureMutable(paper)
         guard let index = paper.artifacts.firstIndex(where: { $0.id == artifactID }) else {
             throw PaperArtifactError.unknownArtifact(artifactID)
         }
@@ -104,12 +118,14 @@ enum PaperArtifactIndex {
 
     /// Computes transitive dependents from explicit artifact dependencies and
     /// parent links. Only downstream artifacts are invalidated.
+    @discardableResult
     static func invalidateDownstream(
         from sourceIDs: Set<UUID>,
         reason: String,
-        paper: inout ResearchPaper
+        paper: inout ResearchPaper,
+        invalidateSourceChecks: Bool = false
     ) -> Set<UUID> {
-        guard !sourceIDs.isEmpty else { return [] }
+        guard !sourceIDs.isEmpty, !paper.isReadOnlyPublished else { return [] }
         var affected = sourceIDs
         var changed = true
         while changed {
@@ -131,16 +147,79 @@ enum PaperArtifactIndex {
                 }
             }
         }
-        for index in paper.claims.indices where paper.claims[index].figureArtifactIDs.contains(where: downstream.contains) {
-            paper.claims[index].needsRecheck = true
+        let affectedWithSources = affected
+        var affectedClaimIDs = Set<UUID>()
+        for index in paper.claims.indices {
+            let figureDependent = paper.claims[index].figureArtifactIDs.contains(where: affectedWithSources.contains)
+            let evidenceDependent = paper.claims[index].evidenceLinks.contains { link in
+                guard let id = link.artifactVersionID else { return false }
+                return affectedWithSources.contains(id)
+            }
+            if figureDependent || evidenceDependent {
+                paper.claims[index].needsRecheck = true
+                affectedClaimIDs.insert(paper.claims[index].id)
+            }
+        }
+
+        // Only the current manuscript revision is mutable. Historical
+        // revisions stay as the immutable record that was submitted.
+        var affectedSectionIDs = Set<UUID>()
+        if let manuscriptIndex = paper.manuscripts.firstIndex(where: { _ in true }),
+           let revisionID = paper.manuscripts[manuscriptIndex].currentRevisionID
+               ?? PaperManuscriptEngine.currentRevision(in: paper.manuscripts[manuscriptIndex])?.id,
+           let revisionIndex = paper.manuscripts[manuscriptIndex].revisions.firstIndex(where: { $0.id == revisionID }) {
+            for sectionIndex in paper.manuscripts[manuscriptIndex].revisions[revisionIndex].sections.indices {
+                let section = paper.manuscripts[manuscriptIndex].revisions[revisionIndex].sections[sectionIndex]
+                let artifactDependent = section.figureArtifactIDs.contains(where: affectedWithSources.contains)
+                    || section.sourceArtifactIDs.contains(where: affectedWithSources.contains)
+                let claimDependent = !Set(section.claimIDs).isDisjoint(with: affectedClaimIDs)
+                if artifactDependent || claimDependent {
+                    paper.manuscripts[manuscriptIndex].revisions[revisionIndex].sections[sectionIndex].needsRecheck = true
+                    paper.manuscripts[manuscriptIndex].revisions[revisionIndex].sections[sectionIndex].recheckReason = reason
+                    paper.manuscripts[manuscriptIndex].revisions[revisionIndex].sections[sectionIndex].recheckedAt = nil
+                    affectedSectionIDs.insert(section.id)
+                }
+            }
+        }
+
+        let downstreamNodes = Set(paper.artifacts.filter { downstream.contains($0.id) }.map(\.nodeID).filter { !$0.isEmpty })
+        var nodesToInvalidate = downstreamNodes
+        if invalidateSourceChecks {
+            nodesToInvalidate.formUnion(paper.artifacts.filter { sourceIDs.contains($0.id) }.map(\.nodeID))
+        }
+        if !affectedClaimIDs.isEmpty { nodesToInvalidate.insert("N12") }
+        if !affectedSectionIDs.isEmpty { nodesToInvalidate.insert("N14") }
+        PaperLifecycleEngine.invalidateHumanChecks(nodeIDs: nodesToInvalidate, reason: reason, paper: &paper)
+        for gateIndex in paper.gates.indices {
+            for checkIndex in paper.gates[gateIndex].checks.indices
+            where nodesToInvalidate.contains(paper.gates[gateIndex].checks[checkIndex].nodeID) {
+                paper.gates[gateIndex].checks[checkIndex].automaticResult = .unavailable
+                paper.gates[gateIndex].checks[checkIndex].evidenceInvalidatedAt = Date()
+                paper.gates[gateIndex].checks[checkIndex].detail = reason
+            }
         }
         paper.auditEvents.append(PaperAuditEvent(
             kind: "downstream_needs_recheck",
-            title: "已标记 \(downstream.count) 个下游版本待复核",
+            title: "已标记 \(downstream.count) 个下游版本、\(affectedClaimIDs.count) 个 Claim 与相关章节待复核",
             detail: reason,
             artifactIDs: Array(downstream)
         ))
         return downstream
+    }
+
+    static func review(_ artifactID: UUID, reason: String, reviewedBy: String = "本地用户", paper: inout ResearchPaper) throws {
+        try PaperLifecycleEngine.ensureMutable(paper)
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !reviewedBy.isEmpty else { throw PaperManuscriptError.needsRecheckReasonRequired }
+        guard let index = paper.artifacts.firstIndex(where: { $0.id == artifactID }) else {
+            throw PaperArtifactError.unknownArtifact(artifactID)
+        }
+        paper.artifacts[index].needsRecheck = false
+        if paper.artifacts[index].status == .changesRequested { paper.artifacts[index].status = .candidate }
+        paper.auditEvents.append(PaperAuditEvent(
+            kind: "artifact_rechecked", title: "人工复核产物：\(paper.artifacts[index].title)",
+            detail: "\(trimmed)；核验人：\(reviewedBy)", artifactIDs: [artifactID]
+        ))
     }
 
     static func reopen(

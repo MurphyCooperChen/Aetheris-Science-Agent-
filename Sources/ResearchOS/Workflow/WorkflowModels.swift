@@ -155,6 +155,9 @@ struct WorkflowNode: Identifiable, Codable, Equatable {
     var parameters: [String: WorkflowParameterValue]
     var inputs: [WorkflowPort]
     var outputs: [WorkflowPort]
+    /// 自然语言描述的"这一步做什么"。由用户或生成器写入，折叠步骤卡优先展示；
+    /// 为空时回退到节点定义的默认说明。不参与执行语义。
+    var stepNote: String?
     /// 对应高层 Mission 阶段；执行节点 ID 与阶段 ID 分离。
     var missionTaskID: UUID?
 
@@ -169,6 +172,7 @@ struct WorkflowNode: Identifiable, Codable, Equatable {
         parameters: [String: WorkflowParameterValue] = [:],
         inputs: [WorkflowPort] = [],
         outputs: [WorkflowPort] = [],
+        stepNote: String? = nil,
         missionTaskID: UUID? = nil
     ) {
         self.id = id
@@ -181,6 +185,7 @@ struct WorkflowNode: Identifiable, Codable, Equatable {
         self.parameters = parameters
         self.inputs = inputs
         self.outputs = outputs
+        self.stepNote = stepNote
         self.missionTaskID = missionTaskID
     }
 
@@ -196,6 +201,7 @@ struct WorkflowNode: Identifiable, Codable, Equatable {
         parameters = try c.decodeIfPresent([String: WorkflowParameterValue].self, forKey: .parameters) ?? [:]
         inputs = try c.decodeIfPresent([WorkflowPort].self, forKey: .inputs) ?? []
         outputs = try c.decodeIfPresent([WorkflowPort].self, forKey: .outputs) ?? []
+        stepNote = try c.decodeIfPresent(String.self, forKey: .stepNote)
         missionTaskID = try c.decodeIfPresent(UUID.self, forKey: .missionTaskID)
     }
 }
@@ -269,6 +275,10 @@ enum WorkflowParameterLabels {
 
 enum WorkflowCanvasLayout {
     static let headerHeight: CGFloat = 34
+    /// 折叠步骤卡的自然语言说明行。
+    static let stepNoteHeight: CGFloat = 25
+    /// 折叠卡底部"在下方插入一步"行。
+    static let stepInsertHeight: CGFloat = 18
     static let verticalPadding: CGFloat = 5
     static let rowHeight: CGFloat = 24
     static let portRadius: CGFloat = 15
@@ -276,14 +286,26 @@ enum WorkflowCanvasLayout {
     static func portCenter(node: WorkflowNode, portID: String, isOutput: Bool) -> CGPoint? {
         if isOutput {
             guard let index = node.outputs.firstIndex(where: { $0.id == portID }) else { return nil }
+            // 折叠卡只显示标题：所有输出端点收束到标题栏右侧，避免连线在空白区绕行。
+            if node.isCollapsed {
+                return CGPoint(
+                    x: CGFloat(node.x + node.width - 15),
+                    y: node.y + Double(headerHeight / 2)
+                )
+            }
             let row = node.inputs.count + index
             return CGPoint(
                 x: CGFloat(node.x + node.width - 15),
                 y: node.y + Double(headerHeight + verticalPadding + CGFloat(row) * rowHeight + rowHeight / 2)
             )
         } else {
-            guard !node.isCollapsed,
-                  let index = node.inputs.firstIndex(where: { $0.id == portID }) else { return nil }
+            guard let index = node.inputs.firstIndex(where: { $0.id == portID }) else { return nil }
+            if node.isCollapsed {
+                return CGPoint(
+                    x: CGFloat(node.x + 15),
+                    y: node.y + Double(headerHeight / 2)
+                )
+            }
             return CGPoint(
                 x: CGFloat(node.x + 15),
                 y: node.y + Double(headerHeight + verticalPadding + CGFloat(index) * rowHeight + rowHeight / 2)
@@ -340,17 +362,55 @@ struct WorkflowEdge: Identifiable, Codable, Equatable {
     }
 }
 
+enum WorkflowGroupBoundary: String, Codable, CaseIterable, Identifiable {
+    case parallel
+    case serial
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .parallel: "组内可并行"
+        case .serial: "组内串行"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: value) ?? .parallel
+    }
+}
+
 struct WorkflowGroup: Identifiable, Codable, Equatable {
     var id: UUID
     var title: String
     var nodeIDs: [UUID]
     var tint: String
+    /// Visual grouping remains the default; only an explicit serial boundary
+    /// adds execution dependencies.
+    var executionBoundary: WorkflowGroupBoundary
 
-    init(id: UUID = UUID(), title: String, nodeIDs: [UUID], tint: String) {
+    init(
+        id: UUID = UUID(),
+        title: String,
+        nodeIDs: [UUID],
+        tint: String,
+        executionBoundary: WorkflowGroupBoundary = .parallel
+    ) {
         self.id = id
         self.title = title
         self.nodeIDs = nodeIDs
         self.tint = tint
+        self.executionBoundary = executionBoundary
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? "分组"
+        nodeIDs = try container.decodeIfPresent([UUID].self, forKey: .nodeIDs) ?? []
+        tint = try container.decodeIfPresent(String.self, forKey: .tint) ?? "gray"
+        executionBoundary = try container.decodeIfPresent(WorkflowGroupBoundary.self, forKey: .executionBoundary) ?? .parallel
     }
 }
 
@@ -360,13 +420,41 @@ struct WorkflowAnnotation: Identifiable, Codable, Equatable {
     var x: Double
     var y: Double
     var width: Double
+    /// Ordinary notes never affect execution unless explicitly enabled.
+    var isExecutionConstraint: Bool
+    var targetNodeIDs: [UUID]
+    var targetGroupIDs: [UUID]
 
-    init(id: UUID = UUID(), text: String, x: Double, y: Double, width: Double) {
+    init(
+        id: UUID = UUID(),
+        text: String,
+        x: Double,
+        y: Double,
+        width: Double,
+        isExecutionConstraint: Bool = false,
+        targetNodeIDs: [UUID] = [],
+        targetGroupIDs: [UUID] = []
+    ) {
         self.id = id
         self.text = text
         self.x = x
         self.y = y
         self.width = width
+        self.isExecutionConstraint = isExecutionConstraint
+        self.targetNodeIDs = targetNodeIDs
+        self.targetGroupIDs = targetGroupIDs
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+        x = try container.decodeIfPresent(Double.self, forKey: .x) ?? 0
+        y = try container.decodeIfPresent(Double.self, forKey: .y) ?? 0
+        width = try container.decodeIfPresent(Double.self, forKey: .width) ?? 190
+        isExecutionConstraint = try container.decodeIfPresent(Bool.self, forKey: .isExecutionConstraint) ?? false
+        targetNodeIDs = try container.decodeIfPresent([UUID].self, forKey: .targetNodeIDs) ?? []
+        targetGroupIDs = try container.decodeIfPresent([UUID].self, forKey: .targetGroupIDs) ?? []
     }
 }
 
@@ -584,6 +672,11 @@ struct WorkflowNodeRunState: Identifiable, Codable, Equatable {
     var cacheKey: String?
     var contextPacket: AgentContextPacket?
     var checkpoint: WorkflowCheckpointRecord?
+    /// For reused/preserved outputs this points at the run that actually wrote
+    /// the files. `WorkflowValue.source.runID` remains the current attempt for
+    /// provenance in injected upstream context.
+    var outputOriginRunID: UUID?
+    var preservedOutOfScope: Bool
 
     init(
         nodeID: UUID,
@@ -598,7 +691,9 @@ struct WorkflowNodeRunState: Identifiable, Codable, Equatable {
         cacheHit: Bool = false,
         cacheKey: String? = nil,
         contextPacket: AgentContextPacket? = nil,
-        checkpoint: WorkflowCheckpointRecord? = nil
+        checkpoint: WorkflowCheckpointRecord? = nil,
+        outputOriginRunID: UUID? = nil,
+        preservedOutOfScope: Bool = false
     ) {
         self.nodeID = nodeID
         self.status = status
@@ -613,6 +708,8 @@ struct WorkflowNodeRunState: Identifiable, Codable, Equatable {
         self.cacheKey = cacheKey
         self.contextPacket = contextPacket
         self.checkpoint = checkpoint
+        self.outputOriginRunID = outputOriginRunID
+        self.preservedOutOfScope = preservedOutOfScope
     }
 
     init(from decoder: Decoder) throws {
@@ -630,6 +727,8 @@ struct WorkflowNodeRunState: Identifiable, Codable, Equatable {
         cacheKey = try container.decodeIfPresent(String.self, forKey: .cacheKey)
         contextPacket = try container.decodeIfPresent(AgentContextPacket.self, forKey: .contextPacket)
         checkpoint = try container.decodeIfPresent(WorkflowCheckpointRecord.self, forKey: .checkpoint)
+        outputOriginRunID = try container.decodeIfPresent(UUID.self, forKey: .outputOriginRunID)
+        preservedOutOfScope = try container.decodeIfPresent(Bool.self, forKey: .preservedOutOfScope) ?? false
     }
 }
 
@@ -644,6 +743,13 @@ struct WorkflowRun: Identifiable, Codable, Equatable {
     var workflowSnapshot: ResearchWorkflow
     var nodeStates: [WorkflowNodeRunState]
     var error: String?
+    /// Set only for continuation/retry attempts. The original run is immutable
+    /// after it reaches a terminal state and remains the cache/audit anchor.
+    var parentRunID: UUID?
+    var rootRunID: UUID?
+    var reason: String?
+    var affectedNodeIDs: [UUID]
+    var events: [WorkflowRunEvent]
 
     init(
         id: UUID = UUID(),
@@ -652,7 +758,12 @@ struct WorkflowRun: Identifiable, Codable, Equatable {
         startedAt: Date = Date(),
         finishedAt: Date? = nil,
         nodeStates: [WorkflowNodeRunState] = [],
-        error: String? = nil
+        error: String? = nil,
+        parentRunID: UUID? = nil,
+        rootRunID: UUID? = nil,
+        reason: String? = nil,
+        affectedNodeIDs: [UUID] = [],
+        events: [WorkflowRunEvent] = []
     ) {
         self.id = id
         self.workflowID = workflow.id
@@ -664,6 +775,30 @@ struct WorkflowRun: Identifiable, Codable, Equatable {
         self.workflowSnapshot = workflow
         self.nodeStates = nodeStates
         self.error = error
+        self.parentRunID = parentRunID
+        self.rootRunID = rootRunID ?? parentRunID
+        self.reason = reason
+        self.affectedNodeIDs = affectedNodeIDs
+        self.events = events
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        workflowID = try container.decode(UUID.self, forKey: .workflowID)
+        workflowName = try container.decodeIfPresent(String.self, forKey: .workflowName) ?? "未命名工作流"
+        projectID = try container.decodeIfPresent(UUID.self, forKey: .projectID)
+        status = try container.decode(WorkflowRunStatus.self, forKey: .status)
+        startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt) ?? Date(timeIntervalSince1970: 0)
+        finishedAt = try container.decodeIfPresent(Date.self, forKey: .finishedAt)
+        workflowSnapshot = try container.decode(ResearchWorkflow.self, forKey: .workflowSnapshot)
+        nodeStates = try container.decodeIfPresent([WorkflowNodeRunState].self, forKey: .nodeStates) ?? []
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        parentRunID = try container.decodeIfPresent(UUID.self, forKey: .parentRunID)
+        rootRunID = try container.decodeIfPresent(UUID.self, forKey: .rootRunID)
+        reason = try container.decodeIfPresent(String.self, forKey: .reason)
+        affectedNodeIDs = try container.decodeIfPresent([UUID].self, forKey: .affectedNodeIDs) ?? []
+        events = try container.decodeIfPresent([WorkflowRunEvent].self, forKey: .events) ?? []
     }
 
     mutating func upsert(_ state: WorkflowNodeRunState) {
@@ -718,6 +853,52 @@ struct WorkflowRunSummary: Identifiable, Codable, Equatable {
     var status: WorkflowRunStatus
     var startedAt: Date
     var finishedAt: Date?
+    var parentRunID: UUID?
+    var rootRunID: UUID?
+    var reason: String?
+    var completedNodeCount: Int
+    var totalNodeCount: Int
+
+    init(
+        id: UUID,
+        workflowID: UUID,
+        workflowName: String,
+        status: WorkflowRunStatus,
+        startedAt: Date,
+        finishedAt: Date?,
+        parentRunID: UUID? = nil,
+        rootRunID: UUID? = nil,
+        reason: String? = nil,
+        completedNodeCount: Int = 0,
+        totalNodeCount: Int = 0
+    ) {
+        self.id = id
+        self.workflowID = workflowID
+        self.workflowName = workflowName
+        self.status = status
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.parentRunID = parentRunID
+        self.rootRunID = rootRunID
+        self.reason = reason
+        self.completedNodeCount = completedNodeCount
+        self.totalNodeCount = totalNodeCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        workflowID = try container.decode(UUID.self, forKey: .workflowID)
+        workflowName = try container.decodeIfPresent(String.self, forKey: .workflowName) ?? "未命名工作流"
+        status = try container.decode(WorkflowRunStatus.self, forKey: .status)
+        startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt) ?? Date(timeIntervalSince1970: 0)
+        finishedAt = try container.decodeIfPresent(Date.self, forKey: .finishedAt)
+        parentRunID = try container.decodeIfPresent(UUID.self, forKey: .parentRunID)
+        rootRunID = try container.decodeIfPresent(UUID.self, forKey: .rootRunID)
+        reason = try container.decodeIfPresent(String.self, forKey: .reason)
+        completedNodeCount = try container.decodeIfPresent(Int.self, forKey: .completedNodeCount) ?? 0
+        totalNodeCount = try container.decodeIfPresent(Int.self, forKey: .totalNodeCount) ?? 0
+    }
 }
 
 struct WorkflowStateSnapshot: Codable {

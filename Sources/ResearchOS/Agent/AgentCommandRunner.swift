@@ -82,6 +82,95 @@ enum AgentCommandRunner {
         return command.dropFirst().contains { ["--output", "-o", ">", ">>"].contains($0) }
     }
 
+    /// Conservative classification for argv. Validation is executed first so
+    /// Git/find output and execution flags cannot slip through as "read-only".
+    static func isReadOnlyCommand(_ command: [String]) -> Bool {
+        guard (try? validate(command: command)) != nil else { return false }
+        let name = URL(fileURLWithPath: command[0]).lastPathComponent
+        let readOnlyExecutables: Set<String> = [
+            "ls", "cat", "pwd", "echo", "grep", "find", "head", "tail",
+            "wc", "sort", "uniq", "diff", "git",
+        ]
+        guard readOnlyExecutables.contains(name), !isDestructive(command) else { return false }
+        let arguments = Array(command.dropFirst())
+        // Automatic read-only execution stays inside the workspace. Absolute
+        // paths, home shorthand and traversal must go through a real prompt so
+        // command reads cannot bypass read-file protection.
+        if arguments.contains(where: { $0.hasPrefix("/") || $0.hasPrefix("~") || $0.contains("..") }) {
+            return false
+        }
+        let lowered = arguments.map { $0.lowercased() }
+        if lowered.contains(where: {
+            $0 == "-o" || $0 == "--output" || $0.hasPrefix("--output=") ||
+            $0.hasPrefix("--output-dir=") || $0 == "--output-dir"
+        }) {
+            return false
+        }
+        if name == "uniq" {
+            // uniq accepts a second positional file as its output destination.
+            var positional = 0
+            for argument in arguments where !argument.hasPrefix("-") {
+                positional += 1
+                if positional >= 2 { return false }
+            }
+        }
+        return true
+    }
+
+    /// Narrow subset eligible for smart-mode automatic execution without a
+    /// prior explicit grant. Content-reading commands (`cat`, `grep`, `diff`,
+    /// `head`, `tail`, `sort`, `uniq`, `git show/log/diff`) stay read-only for
+    /// danger classification but require confirmation until output-level
+    /// sensitive-data handling has been separately validated.
+    static func isAutomaticallySafeCommand(_ command: [String]) -> Bool {
+        guard isReadOnlyCommand(command), let executable = command.first else { return false }
+        let request = AgentPermissionRequest(
+            capability: .executeCommand,
+            target: command.joined(separator: " "),
+            scopePath: ".",
+            isReadOnlyCommand: true
+        )
+        guard !AgentPermissionEngine.hasProtectedTarget(request),
+              !AgentPermissionEngine.requiresSecondConfirmation(request) else { return false }
+        let name = URL(fileURLWithPath: executable).lastPathComponent
+        switch name {
+        case "ls", "pwd", "echo", "find", "wc":
+            return true
+        case "git":
+            let arguments = Array(command.dropFirst())
+            guard let subcommand = arguments.first else { return false }
+            return ["status", "rev-parse", "ls-files"].contains(subcommand)
+        default:
+            return false
+        }
+    }
+
+    static func isAutomaticallySafeShellCommand(_ command: String) -> Bool {
+        guard let argv = simpleShellArguments(command) else { return false }
+        return isAutomaticallySafeCommand(argv)
+    }
+
+    private static func simpleShellArguments(_ command: String) -> [String]? {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 8_192 else { return nil }
+        let forbidden = CharacterSet(charactersIn: ";|&$`<>\\\n\r")
+        guard trimmed.rangeOfCharacter(from: forbidden) == nil else { return nil }
+        return trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    }
+
+    /// Codex exec uses a shell string. Auto-approval is limited to a single
+    /// whitespace-separated simple command with no shell control/expansion
+    /// syntax. Quoted arguments are allowed only after those characters are
+    /// rejected globally; redirection, pipes, substitutions and newlines fail.
+    static func isReadOnlyShellCommand(_ command: String) -> Bool {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 8_192 else { return false }
+        let forbidden = CharacterSet(charactersIn: ";|&$`<>\\\n\r")
+        guard trimmed.rangeOfCharacter(from: forbidden) == nil else { return false }
+        let argv = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        return isReadOnlyCommand(argv)
+    }
+
     static func run(
         command: [String],
         root: URL,

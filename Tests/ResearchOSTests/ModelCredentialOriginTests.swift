@@ -126,6 +126,32 @@ final class ModelCredentialOriginTests: XCTestCase {
         XCTAssertNil(store.snapshot.profiles.first(where: { $0.id == second.id })?.credentialOrigin)
     }
 
+    func testPresenceAndBlankProfileSaveDoNotReadSecretBytes() throws {
+        let original = ModelProfile(
+            name: "Provider", provider: .openAICompatible,
+            baseURL: "https://api.example.com/v1", modelID: "model"
+        )
+        try store.addProfile(original, apiKey: "secret")
+        keychain.readCount = 0
+        keychain.hasCount = 0
+
+        XCTAssertTrue(try store.hasAPIKey(for: original))
+        XCTAssertTrue(try store.hasAPIKey(for: original))
+        XCTAssertEqual(keychain.hasCount, 1, "同一 origin 的存在性状态也应在内存复用")
+        XCTAssertEqual(keychain.readCount, 0, "设置页只查存在性，不得解密密钥")
+
+        var renamed = original
+        renamed.name = "Renamed"
+        try store.updateProfile(renamed, apiKey: "")
+        XCTAssertEqual(keychain.readCount, 0, "留空保存普通设置不得读回并重写密钥")
+        XCTAssertEqual(keychain.values[original.id], "secret")
+
+        _ = try store.apiKey(for: renamed)
+        XCTAssertEqual(keychain.readCount, 1)
+        _ = try store.apiKey(for: renamed)
+        XCTAssertEqual(keychain.readCount, 1, "同一 origin 的本次运行应复用已验证的内存密钥")
+    }
+
     func testRemovingKeyClearsOriginBindingAndKeepsProfile() throws {
         let original = ModelProfile(
             name: "Provider",
@@ -145,12 +171,23 @@ final class ModelCredentialOriginTests: XCTestCase {
 private final class OriginTestKeychain: AgentKeychainStoring {
     var values: [UUID: String] = [:]
     var failDeleteIDs: Set<UUID> = []
+    var readCount = 0
+    var hasCount = 0
 
     func save(_ value: String, for profileID: UUID) throws {
         if value.isEmpty { values.removeValue(forKey: profileID) } else { values[profileID] = value }
     }
 
-    func read(for profileID: UUID) throws -> String? { values[profileID] }
+    func read(for profileID: UUID) throws -> String? {
+        readCount += 1
+        return values[profileID]
+    }
+
+    func hasSecret(for profileID: UUID) throws -> Bool {
+        hasCount += 1
+        return values[profileID]?.isEmpty == false
+    }
+
     func delete(for profileID: UUID) throws {
         if failDeleteIDs.contains(profileID) {
             throw NSError(domain: "OriginTestKeychain", code: 1)

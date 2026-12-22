@@ -318,7 +318,12 @@ struct WorkspaceSettings: Codable, Equatable {
     var showSuggestedPrompts = true
     var modelRoutingPolicy: ModelRoutingPolicy = .selectedProvider
     var requiresNewOriginConfirmation = true
+    // 未显式选择时保持逐次确认；智能托管必须由用户在设置中主动开启。
     var agentPermissions = AgentPermissionSettings()
+    /// 通用对话路由到新循环（Codex 架构移植，FR-11）。默认开；
+    /// 关闭后回落旧 AgentRuntime 循环（后备开关，同一时间仅一套循环活跃）。
+    /// 团队/计划等专用路径不走此开关（仍由旧循环执行）。
+    var useCodexLoop = true
 
     // “需要我”列表的本地过滤偏好；审批记录不会因过滤或关闭而被删除。
     var needsMeEnabled = true
@@ -364,6 +369,7 @@ struct WorkspaceSettings: Codable, Equatable {
         modelRoutingPolicy = (try? container.decodeIfPresent(ModelRoutingPolicy.self, forKey: .modelRoutingPolicy)) ?? .selectedProvider
         requiresNewOriginConfirmation = try container.decodeIfPresent(Bool.self, forKey: .requiresNewOriginConfirmation) ?? true
         agentPermissions = (try? container.decodeIfPresent(AgentPermissionSettings.self, forKey: .agentPermissions)) ?? AgentPermissionSettings()
+        useCodexLoop = try container.decodeIfPresent(Bool.self, forKey: .useCodexLoop) ?? true
         needsMeEnabled = try container.decodeIfPresent(Bool.self, forKey: .needsMeEnabled) ?? true
         needsMeShowApprovals = try container.decodeIfPresent(Bool.self, forKey: .needsMeShowApprovals) ?? true
         needsMeShowFailedRuns = try container.decodeIfPresent(Bool.self, forKey: .needsMeShowFailedRuns) ?? true

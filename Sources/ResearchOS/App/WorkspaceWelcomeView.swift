@@ -22,7 +22,7 @@ struct WorkspaceWelcomeView: View {
                         .frame(width: 48, height: 48)
                         .background(CodexTheme.hover, in: RoundedRectangle(cornerRadius: 13))
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("LABCREW").font(.system(size: 23, weight: .semibold, design: .rounded))
+                        Text("AETHERIS").font(.system(size: 23, weight: .semibold, design: .rounded))
                         Text("科研 Agent 工作台").font(.system(size: 11)).foregroundStyle(CodexTheme.secondary)
                     }
                 }

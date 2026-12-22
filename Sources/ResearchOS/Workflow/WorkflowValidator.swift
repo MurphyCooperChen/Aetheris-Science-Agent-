@@ -169,7 +169,7 @@ struct WorkflowValidator {
             if !definition.isAvailable {
                 issues.append(WorkflowValidationIssue(
                     nodeID: node.id,
-                    message: "\(definition.title)尚未开放：\(definition.availabilityNote ?? "后续阶段实现")"
+                    message: "\(definition.title)当前不可用：\(definition.availabilityNote ?? "当前版本不支持该节点")"
                 ))
             }
             for input in node.inputs where input.isRequired {

@@ -19,6 +19,10 @@ final class WorkflowStore {
     private let fileManager = FileManager.default
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    /// Process-local mutual exclusion across multiple executor instances.
+    /// Claims are intentionally not persisted; launch recovery marks orphaned
+    /// running records interrupted before any continuation is offered.
+    private var activeWorkflowRuns: [UUID: UUID] = [:]
 
     init(storageDirectory: URL? = nil) {
         let base = storageDirectory ?? fileManager.urls(
@@ -89,6 +93,26 @@ final class WorkflowStore {
         let data = try encoder.encode(snapshot)
         try data.write(to: workflowsURL, options: .atomic)
         lastError = nil
+    }
+
+    /// Agent 画布提案的原子提交：先替换内存候选，再持久化；保存失败时
+    /// 恢复旧快照并尝试把旧快照写回，避免内存与磁盘出现两个版本。
+    func commitAgentCanvasWorkflow(_ workflow: ResearchWorkflow, expectedBase: ResearchWorkflow? = nil) throws {
+        guard let index = snapshot.workflows.firstIndex(where: { $0.id == workflow.id }) else {
+            throw WorkspaceStoreError.persistence("要提交的画布不存在")
+        }
+        let previous = snapshot.workflows[index]
+        if let expectedBase, expectedBase != previous {
+            throw WorkspaceStoreError.persistence("画布在审批后已被修改，请重新生成提案")
+        }
+        snapshot.workflows[index] = workflow
+        do {
+            try saveOrThrow()
+        } catch {
+            snapshot.workflows[index] = previous
+            try? saveOrThrow()
+            throw error
+        }
     }
 
     @discardableResult
@@ -200,15 +224,20 @@ final class WorkflowStore {
             edge.targetNodeID = copy.nodes[targetIndex].id
             return edge
         }
+        var groupIDMap: [UUID: UUID] = [:]
         copy.groups = workflow.groups.map { group in
             var group = group
-            group.id = UUID()
+            let newGroupID = UUID()
+            groupIDMap[group.id] = newGroupID
+            group.id = newGroupID
             group.nodeIDs = group.nodeIDs.compactMap { nodeIDMap[$0] }
             return group
         }
         copy.annotations = workflow.annotations.map { annotation in
             var annotation = annotation
             annotation.id = UUID()
+            annotation.targetNodeIDs = annotation.targetNodeIDs.compactMap { nodeIDMap[$0] }
+            annotation.targetGroupIDs = annotation.targetGroupIDs.compactMap { groupIDMap[$0] }
             annotation.x += 32
             annotation.y += 32
             return annotation
@@ -217,6 +246,21 @@ final class WorkflowStore {
         snapshot.selectedWorkflowID = copy.id
         save()
         return copy
+    }
+
+    func claimWorkflow(_ workflowID: UUID, runID: UUID) -> Bool {
+        if let existing = activeWorkflowRuns[workflowID], existing != runID { return false }
+        activeWorkflowRuns[workflowID] = runID
+        return true
+    }
+
+    func releaseWorkflow(_ workflowID: UUID, runID: UUID) {
+        guard activeWorkflowRuns[workflowID] == runID else { return }
+        activeWorkflowRuns.removeValue(forKey: workflowID)
+    }
+
+    func activeRunID(for workflowID: UUID) -> UUID? {
+        activeWorkflowRuns[workflowID]
     }
 
     func recordRun(_ run: WorkflowRun) {
@@ -229,7 +273,12 @@ final class WorkflowStore {
             workflowName: run.workflowName,
             status: run.status,
             startedAt: run.startedAt,
-            finishedAt: run.finishedAt
+            finishedAt: run.finishedAt,
+            parentRunID: run.parentRunID,
+            rootRunID: run.rootRunID,
+            reason: run.reason,
+            completedNodeCount: run.nodeStates.filter { $0.status == .succeeded }.count,
+            totalNodeCount: run.workflowSnapshot.nodes.count
         )
         if let index = snapshot.runSummaries.firstIndex(where: { $0.id == run.id }) {
             snapshot.runSummaries[index] = summary

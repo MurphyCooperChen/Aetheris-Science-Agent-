@@ -47,6 +47,12 @@ struct AgentRunEvent: Identifiable, Codable, Equatable {
     var duration: TimeInterval?
     var attempt: Int?
     var truncated: Bool
+    var toolName: String?
+    var planIndex: Int?
+    var errorKind: String?
+    var inputTokens: Int?
+    var outputTokens: Int?
+    var concurrencyGroup: String?
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -61,6 +67,12 @@ struct AgentRunEvent: Identifiable, Codable, Equatable {
         duration = try c.decodeIfPresent(TimeInterval.self, forKey: .duration)
         attempt = try c.decodeIfPresent(Int.self, forKey: .attempt)
         truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
+        planIndex = try c.decodeIfPresent(Int.self, forKey: .planIndex)
+        errorKind = try c.decodeIfPresent(String.self, forKey: .errorKind)
+        inputTokens = try c.decodeIfPresent(Int.self, forKey: .inputTokens)
+        outputTokens = try c.decodeIfPresent(Int.self, forKey: .outputTokens)
+        concurrencyGroup = try c.decodeIfPresent(String.self, forKey: .concurrencyGroup)
     }
 
     init(
@@ -74,7 +86,13 @@ struct AgentRunEvent: Identifiable, Codable, Equatable {
         toolCallID: String? = nil,
         duration: TimeInterval? = nil,
         attempt: Int? = nil,
-        truncated: Bool = false
+        truncated: Bool = false,
+        toolName: String? = nil,
+        planIndex: Int? = nil,
+        errorKind: String? = nil,
+        inputTokens: Int? = nil,
+        outputTokens: Int? = nil,
+        concurrencyGroup: String? = nil
     ) {
         self.id = id
         self.sequence = sequence
@@ -87,6 +105,12 @@ struct AgentRunEvent: Identifiable, Codable, Equatable {
         self.duration = duration
         self.attempt = attempt
         self.truncated = truncated
+        self.toolName = toolName
+        self.planIndex = planIndex
+        self.errorKind = errorKind
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.concurrencyGroup = concurrencyGroup
     }
 
     enum Kind {
@@ -235,6 +259,12 @@ final class AgentRunHistoryStore {
         toolCallID: String? = nil,
         duration: TimeInterval? = nil,
         attempt: Int? = nil,
+        toolName: String? = nil,
+        planIndex: Int? = nil,
+        errorKind: String? = nil,
+        inputTokens: Int? = nil,
+        outputTokens: Int? = nil,
+        concurrencyGroup: String? = nil,
         secrets: [String] = []
     ) {
         guard let index = runs.firstIndex(where: { $0.id == runID }) else { return }
@@ -249,7 +279,13 @@ final class AgentRunHistoryStore {
             toolCallID: toolCallID,
             duration: duration,
             attempt: attempt,
-            truncated: clean.truncated
+            truncated: clean.truncated,
+            toolName: toolName,
+            planIndex: planIndex,
+            errorKind: errorKind,
+            inputTokens: inputTokens,
+            outputTokens: outputTokens,
+            concurrencyGroup: concurrencyGroup
         )
         runs[index].events.append(event)
         persist()

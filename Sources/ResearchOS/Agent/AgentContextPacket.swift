@@ -167,6 +167,19 @@ enum AgentContextBuilder {
                 source: AgentContextSource(projectID: project?.id, locator: MissionMemory.fileName)
             ))
         }
+        let layeredMemory = AgentMemoryLayer(
+            workspaceRoot: store.supportDirectory,
+            missionID: context.missionID,
+            writeGate: store.writeGate,
+            characterBudget: 12_000
+        ).loadContext(includingProject: context.projectMemoryContext == nil)
+        if !layeredMemory.text.isEmpty {
+            blocks.append(AgentContextBlock(
+                id: "memory.layers", title: "分层记忆（全局 / 项目 / 任务）", kind: "memory",
+                content: layeredMemory.text, access: .injected,
+                source: AgentContextSource(projectID: project?.id)
+            ))
+        }
 
         let user = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let fixedCharacters = blocks.reduce(0) { $0 + $1.content.count } + user.count

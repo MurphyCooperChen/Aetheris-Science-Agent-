@@ -46,6 +46,45 @@ final class AgentRunHistoryTests: XCTestCase {
         XCTAssertNotNil(record.events.first?.id)
     }
 
+    func testTrajectoryMetadataRoundTripsAndLegacyEventDefaultsToNil() throws {
+        let store = AgentRunHistoryStore(storageDirectory: directory)
+        let conversation = UUID()
+        let run = store.beginRun(conversationID: conversation, projectID: nil, profileID: nil, modelID: "m")
+        store.append(
+            AgentRunEvent.Kind.toolCompleted, title: "检索完成", to: run.id,
+            toolCallID: "call-1", duration: 1.25,
+            toolName: "grep", planIndex: 2, errorKind: nil,
+            inputTokens: 1_200, outputTokens: 340, concurrencyGroup: "read-batch-a"
+        )
+        store.append(AgentRunEvent.Kind.error, title: "失败", to: run.id, toolName: "read_file", errorKind: "invalid_arguments")
+        store.finish(run.id, status: .succeeded)
+
+        let reloaded = AgentRunHistoryStore(storageDirectory: directory)
+        let events = try XCTUnwrap(reloaded.runs(for: conversation).first?.events)
+        let completed = try XCTUnwrap(events.first { $0.kind == AgentRunEvent.Kind.toolCompleted })
+        XCTAssertEqual(completed.toolName, "grep")
+        XCTAssertEqual(completed.planIndex, 2)
+        XCTAssertEqual(completed.inputTokens, 1_200)
+        XCTAssertEqual(completed.outputTokens, 340)
+        XCTAssertEqual(completed.concurrencyGroup, "read-batch-a")
+        XCTAssertEqual(completed.duration, 1.25)
+        let failed = try XCTUnwrap(events.first { $0.kind == AgentRunEvent.Kind.error })
+        XCTAssertEqual(failed.errorKind, "invalid_arguments")
+
+        let legacyJSON = """
+        {"id":"\(UUID().uuidString)","sequence":9,"date":"2026-12-15T00:00:00Z","kind":"tool_completed","title":"旧事件","detail":"","status":"success"}
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let legacy = try decoder.decode(AgentRunEvent.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacy.toolName)
+        XCTAssertNil(legacy.planIndex)
+        XCTAssertNil(legacy.errorKind)
+        XCTAssertNil(legacy.inputTokens)
+        XCTAssertNil(legacy.outputTokens)
+        XCTAssertNil(legacy.concurrencyGroup)
+    }
+
     func testSanitizerRedactsSecretsAndTruncates() throws {
         let secret = "explicit-secret-value"
         let text = """

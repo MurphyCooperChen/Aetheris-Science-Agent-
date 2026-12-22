@@ -64,6 +64,114 @@ final class WorkflowCanvasViewModelTests: XCTestCase {
         XCTAssertEqual(canvas.workflow.viewport.offsetY, zoomOffset.height + 40)
     }
 
+    func testRunDockEmptyAndHistoricalReadOnlySnapshots() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = WorkflowStore(storageDirectory: directory)
+        let node = WorkflowNode(kind: "text_input", title: "真实节点", x: 0, y: 0, outputs: [.output("text", "文本", .text)])
+        let workflow = ResearchWorkflow(nodes: [node])
+        let emptyProjection: WorkflowRunTimelineProjection? = nil
+        let emptyDock = WorkflowRunDock(
+            projection: emptyProjection,
+            summaries: [],
+            isReadOnly: false,
+            canResume: false,
+            onSelectRun: { _ in },
+            onExitReplay: {},
+            onResume: {},
+            onRun: {},
+            onFocusNode: { _ in }
+        )
+        let emptyHost = NSHostingView(rootView: emptyDock.frame(width: 1000, height: 42))
+        emptyHost.frame = NSRect(x: 0, y: 0, width: 1000, height: 42)
+        emptyHost.layoutSubtreeIfNeeded()
+
+        var run = WorkflowRun(workflow: workflow, status: .failed, startedAt: Date(timeIntervalSince1970: 1_000), finishedAt: Date(timeIntervalSince1970: 1_012))
+        run.nodeStates = [WorkflowNodeRunState(
+            nodeID: node.id,
+            status: .failed,
+            detail: "输入无效",
+            startedAt: run.startedAt,
+            finishedAt: run.finishedAt,
+            outputs: ["text": WorkflowValue(payload: .text("部分输出"))],
+            log: ["真实日志摘要"],
+            error: "输入无效"
+        )]
+        let projection = WorkflowRunTimelineProjection.project(run: run)
+        XCTAssertEqual(projection.nodes.first?.outputSummary, "部分输出")
+        XCTAssertEqual(projection.durationText, "12 秒")
+        let dock = WorkflowRunDock(
+            projection: projection,
+            summaries: [],
+            isReadOnly: true,
+            canResume: false,
+            onSelectRun: { _ in },
+            onExitReplay: {},
+            onResume: {},
+            onRun: {},
+            onFocusNode: { _ in }
+        )
+        let host = NSHostingView(rootView: dock.frame(width: 1000, height: 104))
+        host.frame = NSRect(x: 0, y: 0, width: 1000, height: 104)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(projection.nodes.first?.logSummary, "真实日志摘要")
+        XCTAssertTrue(projection.timingIsComplete)
+    }
+
+    func testFlowStepsAutoConnectSequentialSemanticPorts() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = WorkflowStore(storageDirectory: directory)
+        let registry = WorkflowNodeRegistry()
+        let workflow = ResearchWorkflow(projectID: UUID(), nodes: [])
+        let canvas = WorkflowCanvasViewModel(workflow: workflow, store: store, registry: registry)
+
+        XCTAssertNotNil(canvas.addFlowStep(kind: "project_input"))
+        XCTAssertNotNil(canvas.addFlowStep(kind: "read_papers"))
+        // 项目输入.papers → 读取 PDF.papers
+        XCTAssertEqual(canvas.workflow.edges.count, 1)
+        XCTAssertEqual(canvas.workflow.edges.first?.sourcePortID, "papers")
+        XCTAssertEqual(canvas.workflow.edges.first?.targetPortID, "papers")
+
+        XCTAssertNotNil(canvas.addFlowStep(kind: "agent_analysis"))
+        // 读取 PDF.text → Agent.documents；citations → citations 精确匹配也连接。
+        let agentEdges = canvas.workflow.edges.filter { $0.targetNodeID == canvas.selectedNode?.id }
+        XCTAssertEqual(agentEdges.count, 2)
+        XCTAssertTrue(agentEdges.contains { $0.sourcePortID == "text" && $0.targetPortID == "documents" })
+        XCTAssertTrue(agentEdges.contains { $0.sourcePortID == "citations" && $0.targetPortID == "citations" })
+
+        XCTAssertNotNil(canvas.addFlowStep(kind: "report_output"))
+        // Agent.report → 报告.documents 语义映射为 report→documents 之外的精确匹配：
+        // 实际可连的是 report 类型到 report 输入，故至少建立一条边且不接控制口。
+        let outputEdges = canvas.workflow.edges.filter { $0.targetNodeID == canvas.selectedNode?.id }
+        XCTAssertFalse(outputEdges.isEmpty)
+        XCTAssertFalse(outputEdges.contains { $0.targetPortID == "when" })
+        XCTAssertEqual(canvas.workflow.nodes.count, 4)
+    }
+
+    func testFlowLayoutOrdersNodesTopToBottomByDependencyLevel() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = WorkflowStore(storageDirectory: directory)
+        let registry = WorkflowNodeRegistry()
+        let input = registry.definition(for: "project_input")!.makeNode(x: 900, y: 900)
+        let papers = registry.definition(for: "read_papers")!.makeNode(x: 100, y: 100)
+        let output = registry.definition(for: "report_output")!.makeNode(x: 500, y: 500)
+        let edge1 = WorkflowEdge(sourceNodeID: input.id, sourcePortID: "papers", targetNodeID: papers.id, targetPortID: "papers")
+        let edge2 = WorkflowEdge(sourceNodeID: papers.id, sourcePortID: "text", targetNodeID: output.id, targetPortID: "report")
+        let workflow = ResearchWorkflow(projectID: UUID(), nodes: [input, papers, output], edges: [edge1, edge2])
+        let canvas = WorkflowCanvasViewModel(workflow: workflow, store: store, registry: registry)
+
+        canvas.flowLayout()
+        let positioned = Dictionary(uniqueKeysWithValues: canvas.workflow.nodes.map { ($0.id, $0) })
+        let inputY = try XCTUnwrap(positioned[input.id]?.y)
+        let papersY = try XCTUnwrap(positioned[papers.id]?.y)
+        let outputY = try XCTUnwrap(positioned[output.id]?.y)
+        XCTAssertLessThan(inputY, papersY)
+        XCTAssertLessThan(papersY, outputY)
+        XCTAssertTrue(canvas.workflow.nodes.allSatisfy(\.isCollapsed), "步骤流默认折叠端口，只留标题与状态")
+    }
+
     func testCanvasOffscreenSnapshotForVisualReview() throws {
         guard ProcessInfo.processInfo.environment["RESEARCHOS_CANVAS_SNAPSHOT"] == "1" else {
             throw XCTSkip("仅在显式要求生成画布快照时运行")
@@ -71,6 +179,7 @@ final class WorkflowCanvasViewModelTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = WorkflowStore(storageDirectory: directory)
+        let workspaceStore = WorkspaceStore(storageDirectory: directory)
         let workflow = WorkflowTemplates.literatureReview(projectID: UUID(), store: store)
         let view = WorkflowCanvasView(
             workflow: workflow,
@@ -81,6 +190,7 @@ final class WorkflowCanvasViewModelTests: XCTestCase {
             onRun: {}
         )
             .environment(store)
+            .environment(workspaceStore)
             .frame(width: 1200, height: 720)
         let hosting = NSHostingView(rootView: view)
         hosting.frame = NSRect(x: 0, y: 0, width: 1200, height: 720)
@@ -95,6 +205,86 @@ final class WorkflowCanvasViewModelTests: XCTestCase {
         let url = URL(fileURLWithPath: "/tmp/researchos-verify/workflow-canvas-offscreen.png")
         try png.write(to: url)
         print("CANVAS_SNAPSHOT=\(url.path)")
+
+        // 空画布引导：首次进入、没有任何节点。
+        let empty = ResearchWorkflow(name: "空白流程", projectID: nil, nodes: [])
+        let emptyView = WorkflowCanvasView(
+            workflow: empty, store: store, execution: nil,
+            onWorkflowChange: { _ in }, onRun: {}
+        )
+        .environment(store)
+        .environment(workspaceStore)
+        .frame(width: 1100, height: 700)
+        try renderCanvas(emptyView, width: 1100, height: 700,
+                          name: "canvas-empty-guide", output: url.deletingLastPathComponent())
+
+        // 一键步骤流：按空态"读文献并综述"铺出的四步纵向链。
+        let registry = WorkflowNodeRegistry()
+        let flow = ResearchWorkflow(name: "文献综述步骤流", projectID: nil, nodes: [])
+        let flowCanvas = WorkflowCanvasViewModel(workflow: flow, store: store, registry: registry)
+        let notes: [String: String] = [
+            "project_input": "带入当前项目的 3 篇钙钛矿论文与研究问题",
+            "read_papers": "读取正文与页码引用，提取方法、样本与局限",
+            "agent_analysis": "比较稳定性测试条件与结论，保留可核实出处",
+            "report_output": "生成对比表与综述报告，供核对和导出"
+        ]
+        for kind in ["project_input", "read_papers", "agent_analysis", "report_output"] {
+            guard let id = flowCanvas.addFlowStep(kind: kind) else { continue }
+            if let index = flowCanvas.workflow.nodes.firstIndex(where: { $0.id == id }) {
+                flowCanvas.workflow.nodes[index].stepNote = notes[kind]
+            }
+        }
+        flowCanvas.flowLayout()
+        let flowView = WorkflowCanvasView(
+            workflow: flowCanvas.workflow, store: store, execution: nil,
+            onWorkflowChange: { _ in }, onRun: {}
+        )
+        .environment(store)
+        .environment(workspaceStore)
+        .frame(width: 1100, height: 700)
+        try renderCanvas(flowView, width: 1100, height: 700,
+                          name: "canvas-flow-steps", output: url.deletingLastPathComponent())
+
+        // 自然语言生成入口。
+        let composer = WorkflowStepComposerView(
+            prompt: .constant("检索近三年钙钛矿稳定性文献，比较方法并生成综述报告"),
+            isGenerating: false,
+            message: nil,
+            onGenerate: {},
+            onCancel: {}
+        )
+        .environment(store)
+        try renderCanvas(composer, width: 540, height: 300,
+                          name: "canvas-step-composer", output: url.deletingLastPathComponent())
+    }
+
+    @MainActor
+    private func renderCanvas<V: View>(_ view: V, width: Int, height: Int, name: String, output: URL) throws {
+        let hosting = NSHostingView(rootView: view)
+        hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.contentView = hosting
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.orderFrontRegardless()
+        hosting.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+            window.orderOut(nil)
+            throw NSError(domain: "CanvasSnapshot", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法创建 \(name) 位图"])
+        }
+        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+        guard let png = bitmap.representation(using: .png, properties: [:]) else {
+            window.orderOut(nil)
+            throw NSError(domain: "CanvasSnapshot", code: 2, userInfo: [NSLocalizedDescriptionKey: "无法编码 \(name)"])
+        }
+        window.orderOut(nil)
+        let target = output.appendingPathComponent("\(name).png")
+        try png.write(to: target)
+        print("CANVAS_SNAPSHOT=\(target.path)")
     }
 
     func testFiftyNodeGraphValidationAndEditingPerformance() throws {
@@ -618,7 +808,7 @@ final class WorkflowCanvasViewModelTests: XCTestCase {
         let registry = WorkflowNodeRegistry()
         let tall = registry.definition(for: "agent_analysis")!.makeNode(x: 0, y: 0)
         let short = registry.definition(for: "text_input")!.makeNode(x: 10, y: 0)
-        let expectedHeight = 34 + 5 + (tall.inputs.count + tall.outputs.count) * 24 + 8
+        let expectedHeight = 34 + 25 + 5 + (tall.inputs.count + tall.outputs.count) * 24 + 8
         XCTAssertEqual(WorkflowCanvasGeometry.estimatedHeight(tall), Double(expectedHeight), accuracy: 0.001)
         XCTAssertGreaterThan(WorkflowCanvasGeometry.estimatedHeight(tall), 190)
         XCTAssertEqual(WorkflowCanvasGeometry.nodeRect(tall).height, CGFloat(expectedHeight), accuracy: 0.001)

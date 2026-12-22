@@ -647,6 +647,66 @@ private struct WorkflowHistoricalRunView: View {
 /// Pre-run confirmation sheet (Coze-style "试运行"): shows validation issues,
 /// editable input parameters for every node, and the model about to be used.
 /// Cancel leaves the workflow untouched; Run applies edits then starts.
+/// 自然语言生成步骤链的输入框。模型不可用时仍会走本地关键词规划。
+struct WorkflowStepComposerView: View {
+    @Binding var prompt: String
+    let isGenerating: Bool
+    let message: String?
+    let onGenerate: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 9) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 15))
+                    .foregroundStyle(CodexTheme.accent)
+                Text("用一句话描述研究流程")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Button("关闭", action: onCancel)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(CodexTheme.secondary)
+            }
+
+            Text("例如：检索近三年钙钛矿稳定性文献，提取方法与结论，做一张对比表并生成报告。")
+                .font(.system(size: 10))
+                .foregroundStyle(CodexTheme.tertiary)
+
+            TextField("描述你想完成的研究…", text: $prompt, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .lineLimit(3...6)
+                .padding(11)
+                .background(CodexTheme.input, in: RoundedRectangle(cornerRadius: 8))
+                .overlay { RoundedRectangle(cornerRadius: 8).stroke(CodexTheme.border) }
+                .disabled(isGenerating)
+
+            if let message {
+                Text(message)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(CodexTheme.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Text("生成后每一步都可以改标题、说明和参数；连线仍按端口类型校验。")
+                    .font(.system(size: 9))
+                    .foregroundStyle(CodexTheme.tertiary)
+                Spacer()
+                Button("取消", action: onCancel)
+                Button(isGenerating ? "生成中…" : "生成步骤", systemImage: "wand.and.stars", action: onGenerate)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isGenerating || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+        }
+        .padding(20)
+        .frame(width: 540)
+        .background(CodexTheme.background)
+    }
+}
+
 struct WorkflowRunPanelView: View {
     @Environment(\.dismiss) private var dismiss
 

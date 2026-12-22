@@ -22,6 +22,9 @@ enum MissionSandboxProfile {
         "/private/etc",
         "/private/var/db/timezone",
         "/private/var/db/dyld",
+        // macOS 的 /bin/sh -> /private/var/select/sh -> /bin/bash。
+        // 只放行 /bin 时 shell 启动会报 "Error opening /private/var/select/sh"。
+        "/private/var/select",
     ]
 
     static let runtimeReadLiterals = [
@@ -35,6 +38,7 @@ enum MissionSandboxProfile {
         "/private/etc/master.passwd",
         "/private/etc/protocols",
         "/private/etc/services",
+        "/private/var/select/sh",
     ]
 
     struct Configuration: Equatable, Sendable {

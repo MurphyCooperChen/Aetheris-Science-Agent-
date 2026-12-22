@@ -11,6 +11,9 @@ struct BrowserApprovalRequest: Identifiable, Equatable {
     let summary: String
     let destination: String?
     var requiresDangerousConfirmation = false
+    /// Only ordinary Agent conversations offer task/workspace memory. Mission
+    /// and Workflow browser gates keep their original one-shot semantics.
+    var supportsRemembering = false
 }
 
 struct BrowserElementInfo: Equatable {

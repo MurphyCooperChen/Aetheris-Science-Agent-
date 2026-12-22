@@ -174,18 +174,46 @@ enum MissionArtifactLibrary {
     static func artifacts(
         for turnID: UUID?,
         conversationID: UUID?,
+        runID: UUID? = nil,
+        resultMessageID: UUID? = nil,
         in mission: ResearchMission,
         includeUnattached: Bool = false
     ) -> [MissionArtifact] {
-        guard let turnID else { return includeUnattached ? mission.artifacts.filter { $0.sourceTurnID == nil } : [] }
-        return mission.artifacts.filter { artifact in
+        // A result receipt owns its exact run. This prevents a retry from
+        // repeating the previous run's files on the new assistant message.
+        if let resultMessageID {
+            let exact = mission.artifacts.filter { $0.sourceMessageID == resultMessageID }
+            if !exact.isEmpty { return deduped(exact) }
+        }
+        if let runID {
+            let runArtifacts = mission.artifacts.filter { $0.missionRunID == runID }
+            if !runArtifacts.isEmpty { return deduped(runArtifacts) }
+        }
+        guard let turnID else {
+            return includeUnattached ? deduped(mission.artifacts.filter { $0.sourceTurnID == nil && $0.missionRunID == nil }) : []
+        }
+        return deduped(mission.artifacts.filter { artifact in
             if let artifactTurn = artifact.sourceTurnID {
                 return artifactTurn == turnID
             }
             if artifact.conversationID == conversationID, let sourceMessage = artifact.sourceMessageID,
                sourceMessage == turnID { return true }
             return includeUnattached && artifact.sourceTurnID == nil
-        }
+        })
+    }
+
+    static func versions(of artifact: MissionArtifact, in mission: ResearchMission) -> [MissionArtifact] {
+        let logical = artifact.logicalPath ?? artifact.relativePath
+        return mission.artifacts.filter { ($0.logicalPath ?? $0.relativePath) == logical }
+            .sorted { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+                return lhs.id.uuidString > rhs.id.uuidString
+            }
+    }
+
+    private static func deduped(_ artifacts: [MissionArtifact]) -> [MissionArtifact] {
+        var seen = Set<String>()
+        return artifacts.filter { seen.insert($0.relativePath).inserted }
     }
 
     // MARK: - Directory reconciliation
@@ -228,10 +256,11 @@ enum MissionArtifactLibrary {
         baseline: [String: MissionFileFingerprint],
         existing: [MissionArtifact],
         conversationID: UUID?,
-        sourceTurnID: UUID?
+        sourceTurnID: UUID?,
+        missionRunID: UUID? = nil
     ) -> [MissionArtifact] {
         let current = snapshot(directory: directory)
-        let registered = Set(existing.map(\.relativePath))
+        let registered = Set(existing.filter { $0.missionRunID == missionRunID }.map(\.relativePath))
         var added: [MissionArtifact] = []
         for (path, fingerprint) in current {
             guard !registered.contains(path) else { continue }
@@ -242,11 +271,13 @@ enum MissionArtifactLibrary {
                 name: displayName(for: path),
                 relativePath: path,
                 kind: ext,
+                missionRunID: missionRunID,
                 size: fingerprint.size,
                 conversationID: conversationID,
                 sourceTurnID: sourceTurnID,
                 isPrimary: isPrimary(relativePath: path, category: category),
-                category: category
+                category: category,
+                logicalPath: path
             ))
         }
         return sort(added)

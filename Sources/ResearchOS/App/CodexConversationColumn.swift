@@ -11,6 +11,11 @@ struct CodexConversationColumn: View {
     let runtime: AgentRuntime?
     var mission: ResearchMission?
     var missionDirectory: URL?
+    var onMissionFeedback: ((UUID, String, String) -> Void)?
+    var onPrefillPrompt: ((String) -> Void)?
+    var onRetryMission: (() -> Void)?
+    var onShowMissionActivity: (() -> Void)?
+    var onShowArtifactVersions: ((MissionArtifact) -> Void)?
     var onPreviewArtifact: ((MissionArtifact, URL) -> Void)?
 
     @Binding var prompt: String
@@ -33,9 +38,17 @@ struct CodexConversationColumn: View {
     var onSendToCanvas: ((String) -> Void)?
     /// Forks a new branch at the turn owning this message and regenerates it.
     var onForkMessage: ((UUID) -> Void)?
+    var onGeneratePlanCanvas: ((AgentConversation) async throws -> UUID?)?
+    var onLocateCanvasNode: ((UUID) -> Void)?
     @FocusState private var focused: Bool
+    @StateObject private var voice = VoiceInputController()
+    @State private var voiceBasePrompt = ""
     @State private var preflightPacket: AgentContextPacket?
     @State private var showingInterruptedRetryConfirm = false
+    @State private var interruptedRetryError: String?
+    /// Token details are deliberately quiet: reveal them while the pointer is
+    /// over the conversation, and keep warnings/compaction notes visible.
+    @State private var isConversationHovered = false
 
     private var interruptedRun: AgentRunRecord? {
         guard let id = conversation?.id, !(runtime?.isRunning ?? false) else { return nil }
@@ -64,6 +77,11 @@ struct CodexConversationColumn: View {
 
     private var lastAssistantMessageID: UUID? {
         conversation?.messages.last(where: { $0.role == .assistant })?.id
+    }
+
+    private var missionResultMessageID: UUID? {
+        guard let mission, mission.conversationID == conversation?.id else { return nil }
+        return mission.lastResultMessageID
     }
 
     private var lastAssistantMessageContent: String {
@@ -99,6 +117,8 @@ struct CodexConversationColumn: View {
             matching.append(contentsOf: MissionArtifactLibrary.artifacts(
                 for: turnID,
                 conversationID: conversation?.id,
+                runID: mission.lastResultMessageID == message.id ? mission.lastRunID : nil,
+                resultMessageID: message.id,
                 in: mission
             ))
         }
@@ -181,17 +201,63 @@ struct CodexConversationColumn: View {
                     onRetry: { showingInterruptedRetryConfirm = true },
                     onDismiss: { runHistory.dismissInterruptedRun(interruptedRun.id) }
                 )
+                .alert(
+                    "无法重新执行",
+                    isPresented: Binding(
+                        get: { interruptedRetryError != nil },
+                        set: { if !$0 { interruptedRetryError = nil } }
+                    )
+                ) {
+                    Button("好", role: .cancel) { interruptedRetryError = nil }
+                } message: {
+                    Text(interruptedRetryError ?? "未知错误")
+                }
             }
             if hasMessages, let conversation {
                 messageList(conversation)
             } else {
                 emptyState
             }
+            // 新循环：token 用量 + 压缩审计（五场景之 usage；旧循环无此字段不显示）。
+            if let runState, runState.tokenUsage != nil || runState.compactionNote != nil {
+                CodexLoopUsageBar(
+                    usage: runState.tokenUsage,
+                    compactionNote: runState.compactionNote,
+                    errorMessage: nil,
+                    usageVisible: isConversationHovered
+                )
+            }
             composerArea
         }
         .background(CodexTheme.background)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onHover { hovering in
+            isConversationHovered = hovering
+        }
         .sheet(item: $preflightPacket) { packet in
             AgentContextPacketView(packet: packet, isPreflight: true)
+        }
+        .onChange(of: voice.transcript) { _, transcript in
+            guard voice.isListening || !transcript.isEmpty else { return }
+            let base = voiceBasePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            if base.isEmpty {
+                prompt = transcript
+            } else if transcript.isEmpty {
+                prompt = voiceBasePrompt
+            } else {
+                prompt = voiceBasePrompt + " " + transcript
+            }
+        }
+        .alert(
+            "语音输入不可用",
+            isPresented: Binding(
+                get: { voice.errorMessage != nil },
+                set: { if !$0 { voice.errorMessage = nil } }
+            )
+        ) {
+            Button("好", role: .cancel) { voice.errorMessage = nil }
+        } message: {
+            Text(voice.errorMessage ?? "未知错误")
         }
         .confirmationDialog(
             "重新执行上次中断的任务？",
@@ -206,17 +272,40 @@ struct CodexConversationColumn: View {
     }
 
     private func retryInterruptedTurn() {
-        guard var conversation, let runtime,
-              let profile = agentStore.selectedProfile else { return }
-        let removed = InterruptedTurnCleaner.trimIncompleteTail(&conversation)
-        if removed > 0 { agentStore.update(conversation) }
+        guard let conversation else {
+            interruptedRetryError = "找不到要重试的对话；请重新打开该会话后再试。"
+            return
+        }
+        guard let runtime else {
+            interruptedRetryError = "Agent 尚未就绪，暂时无法重新执行；请稍后再试。"
+            return
+        }
+        guard let profile = agentStore.selectedProfile else {
+            let message = "尚未配置可用模型，无法重新执行；请先在模型设置中选择模型。"
+            runtime.state(for: conversation.id)?.errorMessage = message
+            interruptedRetryError = message
+            return
+        }
         let context = AgentContext(
             projectID: conversation.projectID ?? selectedProject?.id,
             paperIDs: Array(selectedPaperIDs),
             datasetIDs: Array(selectedDatasetIDs),
             canvasReferences: canvasReferences
         )
-        runtime.regenerate(conversation: conversation, context: context, profile: profile)
+        switch runtime.retryInterruptedTurn(
+            conversation: conversation,
+            context: context,
+            profile: profile
+        ) {
+        case .success:
+            if let runID = interruptedRun?.id {
+                runHistory.dismissInterruptedRun(runID)
+            }
+        case .failure(let error):
+            let message = error.localizedDescription ?? "无法重新执行，请检查工作区与模型配置。"
+            runtime.state(for: conversation.id)?.errorMessage = message
+            interruptedRetryError = message
+        }
     }
 
     private var otherApprovalsInbox: some View {
@@ -259,8 +348,8 @@ struct CodexConversationColumn: View {
                 VStack(spacing: 0) {
                     Spacer(minLength: 24)
                     VStack(spacing: 0) {
-                        Image(systemName: "chevron.left.forwardslash.chevron.right")
-                            .font(.system(size: 34, weight: .light))
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 30, weight: .light))
                             .foregroundStyle(CodexTheme.text)
                             .frame(width: 58, height: 58)
                             .background(CodexTheme.hover, in: RoundedRectangle(cornerRadius: 16))
@@ -370,7 +459,18 @@ struct CodexConversationColumn: View {
                             savedNotes: savedNotes(for: message),
                             artifactDirectory: missionDirectory,
                             workspaceRoot: store.supportDirectory,
+                            missionStatus: mission?.status,
+                            missionResultMessageID: missionResultMessageID,
                             onPreviewArtifact: onPreviewArtifact,
+                            onRetryMission: onRetryMission,
+                            onShowMissionActivity: onShowMissionActivity,
+                            onShowArtifactVersions: onShowArtifactVersions,
+                            missionForVersions: mission,
+                            feedback: mission?.feedback.last(where: { $0.missionRunID == mission?.lastRunID }),
+                            onFeedback: { rating, reason in
+                                onMissionFeedback?(message.id, rating, reason)
+                            },
+                            onPrefillPrompt: onPrefillPrompt,
                             canRetry: message.id == lastAssistantMessageID && lastTurnFailed,
                             actionsEnabled: !(runState?.isRunning ?? false)
                         )
@@ -390,12 +490,25 @@ struct CodexConversationColumn: View {
                                 } catch {
                                     runtime?.state(for: conversation.id)?.errorMessage = error.localizedDescription
                                 }
-                            }
+                            },
+                            onGenerateCanvas: onGeneratePlanCanvas.map { action in
+                                { try await action(conversation) }
+                            },
+                            onLocateNode: onLocateCanvasNode
                         )
                         .id("conversation-plan")
                     }
 
                     if let runState, runState.isRunning {
+                        // Steer is sent to the active runner immediately but
+                        // persisted with the journal at turn exit. Show it now
+                        // as a transient row so the user gets explicit receipt
+                        // without writing a duplicate message at completion.
+                        ForEach(Array(runState.steerTexts.enumerated()), id: \.offset) { index, text in
+                            pendingSteerMessage(text, index: index)
+                                .id("pending-steer-\(index)")
+                        }
+
                         let liveActivity = AgentActivityBuilder.liveActivity(state: runState)
                         if store.settings.showAgentActivity && !liveActivity.isEmpty {
                             AgentTurnActivityView(
@@ -435,7 +548,36 @@ struct CodexConversationColumn: View {
                     proxy.scrollTo("streaming", anchor: .bottom)
                 }
             }
+            .onChange(of: runState?.steerTexts.count) { _, count in
+                guard runState?.conversationID == conversation.id, let count, count > 0 else { return }
+                withAnimation(.easeOut(duration: 0.18)) {
+                    proxy.scrollTo("pending-steer-\(count - 1)", anchor: .bottom)
+                }
+            }
         }
+    }
+
+    private func pendingSteerMessage(_ text: String, index: Int) -> some View {
+        HStack {
+            Spacer(minLength: 70)
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(text)
+                    .font(.system(size: 12.5))
+                    .textSelection(.enabled)
+                    .lineSpacing(3)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(CodexTheme.selected.opacity(0.82), in: RoundedRectangle(cornerRadius: 13))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 13).stroke(CodexTheme.border)
+                    }
+                Label("已追加到当前轮，将在下一次模型请求生效", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(CodexTheme.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("pending-steer-\(index)")
     }
 
     private func streamingMessage(_ text: String) -> some View {
@@ -483,12 +625,14 @@ struct CodexConversationColumn: View {
                         case .datasetAnalysis: "analyze_dataset"
                         case .chemistry: "chemistry_descriptors"
                         case .literatureSearch: "search_literature"
+                        case .webSearch: "web_search"
                         case .note: "propose_research_note"
                         case .readFile: "read_file"
                         case .fileWrite: "write_file"
                         case .command: "exec_command"
                         }
                     } ?? "propose_research_note",
+                    titleOverride: approval.reviewText == nil ? nil : approval.title,
                     projectName: approval.note.flatMap { note in store.projects.first { $0.id == note.projectID }?.name },
                     targetPath: approval.note.flatMap { note in store.projects.first { $0.id == note.projectID }.map { "工作区 workspace.json · 项目笔记「\($0.name)」" } }
                         ?? approval.workspaceProposal?.targetPath.map { "工作区相对路径：\($0)" },
@@ -511,6 +655,20 @@ struct CodexConversationColumn: View {
                             approved: approved,
                             dangerousConfirmed: dangerousConfirmed
                         )
+                    },
+                    respondWithRememberScope: { approved, dangerousConfirmed, scope in
+                        runtime?.resolveApproval(
+                            conversationID: conversationID,
+                            toolCallID: approval.toolCallID,
+                            approvalID: approval.id,
+                            approved: approved,
+                            dangerousConfirmed: dangerousConfirmed,
+                            rememberScope: scope
+                        )
+                    },
+                    taskGrantsPaused: runtime?.taskPermissionsPaused == true,
+                    onCancelTurn: {
+                        runtime?.cancel(conversationID: conversationID)
                     }
                 )
                 .frame(maxWidth: 760)
@@ -711,9 +869,8 @@ struct CodexConversationColumn: View {
                 .help("选择 Agent 对研究笔记和固定数据分析的审批方式")
                 .accessibilityLabel("Agent 操作审批方式")
 
-                if composerMode == "research" {
-                    deliverableMenu
-                }
+                // 交付格式由用户提示词决定，不再在输入栏暴露勾选项；
+                // 底层仍保留证据链与报告生成，避免缺省为空导致没有主产物。
 
                 if selectedPaperCount + selectedDatasetCount > 0 {
                     Button { showingResourcePicker = true } label: {
@@ -722,6 +879,19 @@ struct CodexConversationColumn: View {
                     }
                     .buttonStyle(.plain)
                 }
+
+                Button {
+                    NotificationCenter.default.post(name: .researchOSShowAgentBrowser, object: nil)
+                } label: {
+                    Image(systemName: "globe")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(CodexTheme.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("打开任务浏览器：可手动登录知网、处理验证码，再让 Agent 检索")
+                .accessibilityLabel("打开任务浏览器")
 
                 Button {
                     preflightPacket = AgentContextBuilder.make(
@@ -748,9 +918,44 @@ struct CodexConversationColumn: View {
 
                 Spacer()
 
+                Button {
+                    if voice.isListening {
+                        voice.stop()
+                    } else {
+                        // 保留已有草稿，语音转写追加在其后；停止后由用户确认发送。
+                        voiceBasePrompt = prompt
+                        voice.start()
+                    }
+                } label: {
+                    Image(systemName: voice.isListening ? "waveform.circle.fill" : "mic")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(voice.isListening ? CodexTheme.accent : CodexTheme.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(voice.isListening ? CodexTheme.accent.opacity(0.14) : CodexTheme.hover, in: Circle())
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(voice.isListening ? "停止听写（⌘⇧M）" : "语音输入（⌘⇧M）：说完后确认文字再发送；可直接说“打开画布”“调成深色”“切换到 DeepSeek”")
+                .accessibilityLabel(voice.isListening ? "停止语音输入" : "开始语音输入")
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+
                 ModelPickerControl(showingModelSettings: $showingModelSettings)
 
                 if runState?.isRunning == true {
+                    // 运行中也允许把输入作为 steer 追加到当前轮（TR-10.2 场景5）。
+                    if canSend {
+                        Button(action: onSend) {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(CodexTheme.background)
+                                .frame(width: 29, height: 29)
+                                .background(CodexTheme.text, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .help("追加到当前轮（不重新开始）")
+                        .accessibilityLabel("追加到当前轮")
+                    }
                     Button { runtime?.cancel(conversationID: conversation?.id) } label: {
                         Image(systemName: "stop.fill")
                             .font(.system(size: 10))
@@ -759,6 +964,8 @@ struct CodexConversationColumn: View {
                             .background(CodexTheme.selected, in: Circle())
                     }
                     .buttonStyle(.plain)
+                    .help("停止本轮；已完成的观察与部分回复会保留")
+                    .accessibilityLabel("停止本轮")
                 } else {
                     Button(action: onSend) {
                         Image(systemName: "arrow.up")
@@ -770,6 +977,8 @@ struct CodexConversationColumn: View {
                     .buttonStyle(.plain)
                     .disabled(!canSend)
                     .keyboardShortcut(.return, modifiers: .command)
+                    .help("发送")
+                    .accessibilityLabel("发送消息")
                 }
             }
             .padding(.horizontal, 11)
@@ -805,7 +1014,7 @@ struct CodexConversationColumn: View {
     }
 
     private var agentMark: some View {
-        Image(systemName: "chevron.left.forwardslash.chevron.right")
+        Image(systemName: "sparkles")
             .font(.system(size: 10, weight: .medium))
             .foregroundStyle(CodexTheme.text)
             .frame(width: 25, height: 25)
@@ -855,7 +1064,16 @@ struct CodexMessageRow: View {
     var savedNotes: [AgentArtifact] = []
     var artifactDirectory: URL?
     var workspaceRoot: URL?
+    var missionStatus: MissionStatus?
+    var missionResultMessageID: UUID?
     var onPreviewArtifact: ((MissionArtifact, URL) -> Void)?
+    var onRetryMission: (() -> Void)?
+    var onShowMissionActivity: (() -> Void)?
+    var onShowArtifactVersions: ((MissionArtifact) -> Void)?
+    var missionForVersions: ResearchMission?
+    var feedback: MissionFeedback?
+    var onFeedback: ((String, String) -> Void)?
+    var onPrefillPrompt: ((String) -> Void)?
     /// "again" is offered only for the last message of a failed/interrupted turn.
     var canRetry = false
     var actionsEnabled = true
@@ -876,15 +1094,31 @@ struct CodexMessageRow: View {
                     .padding(.leading, 36)
                     .padding(.top, 2)
             }
-            if message.role == .assistant, !artifacts.isEmpty {
+            if message.role == .assistant,
+               !artifacts.isEmpty || (message.id == missionResultMessageID && missionStatus != nil) {
                 MissionArtifactTurnSection(
                     artifacts: artifacts,
                     directory: artifactDirectory,
                     workspaceRoot: workspaceRoot,
-                    onPreview: onPreviewArtifact
+                    missionStatus: message.id == missionResultMessageID ? missionStatus : nil,
+                    onPreview: onPreviewArtifact,
+                    onRetry: onRetryMission,
+                    onContinue: onShowMissionActivity,
+                    onShowVersions: onShowArtifactVersions,
+                    missionForVersions: missionForVersions
                 )
                 .padding(.leading, 36)
                 .padding(.top, 2)
+                if let onFeedback, message.id == missionResultMessageID {
+                    MissionFeedbackCard(
+                        runID: nil,
+                        existing: feedback,
+                        onSubmit: onFeedback,
+                        onFollowUp: { onPrefillPrompt?($0) }
+                    )
+                    .padding(.leading, 36)
+                    .padding(.top, 2)
+                }
             }
         }
         .onHover { hovering in
@@ -1022,7 +1256,7 @@ struct CodexMessageRow: View {
             }
         } else {
             HStack(alignment: .top, spacing: 11) {
-                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                Image(systemName: "sparkles")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(CodexTheme.text)
                     .frame(width: 25, height: 25)
@@ -1190,12 +1424,10 @@ private struct CodexToolCallRow: View {
                             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(change.operation == .delete ? Color.red : CodexTheme.green)
                         ScrollView(.horizontal, showsIndicators: false) {
-                            Text(change.unifiedDiff)
-                                .font(.system(size: 9, design: .monospaced))
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: true, vertical: false)
+                            UnifiedDiffView(diff: change.unifiedDiff)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxHeight: 180)
+                        .frame(maxHeight: 240)
                     }
                     .padding(9)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1231,14 +1463,25 @@ private struct CodexToolCallRow: View {
 struct CodexApprovalCard: View {
     let approval: PendingApproval
     let toolName: String
+    /// 新循环提供精确标题（如"允许执行命令？"）；nil 时沿用旧审批 kind 文案。
+    var titleOverride: String? = nil
     let projectName: String?
     let targetPath: String?
     let isResolving: Bool
     let resolvingDecision: Bool?
     let respond: (Bool) -> Void
     var respondWithDangerConfirmation: ((Bool, Bool) -> Void)? = nil
+    var respondWithRememberScope: ((Bool, Bool, AgentApprovalRememberScope) -> Void)? = nil
+    var taskGrantsPaused = false
+    /// 新循环"取消本轮"：中止整个 turn（区别于仅拒绝这一次工具调用）。
+    var onCancelTurn: (() -> Void)? = nil
     @State private var expanded = false
     @State private var dangerousConfirmed = false
+    @State private var rememberScope: AgentApprovalRememberScope = .once
+
+    private var canRemember: Bool {
+        !approval.requiresDangerousConfirmation && approval.kind != .note
+    }
 
     private var approvalKind: ResearchApprovalKind { approval.kind }
     private var approvedButtonTitle: String {
@@ -1250,12 +1493,18 @@ struct CodexApprovalCard: View {
         }
     }
 
+    private var approveButtonTitleWithScope: String {
+        guard canRemember, rememberScope != .once else { return approvedButtonTitle }
+        return rememberScope == .task ? "本任务允许" : "始终允许"
+    }
+
     private var approvalTitle: String {
         switch approvalKind {
         case .note: "请求写入研究笔记"
         case .datasetAnalysis: "允许分析本地数据集？"
         case .chemistry: "允许计算分子描述符？"
         case .literatureSearch: "允许发送文献检索查询？"
+        case .webSearch: "允许发送全网搜索查询？"
         case .readFile: "允许读取这个工作区位置？"
         case .fileWrite: "允许写入工作区文件？"
         case .command: "允许执行白名单命令？"
@@ -1264,7 +1513,7 @@ struct CodexApprovalCard: View {
 
     private var dangerousConfirmationText: String {
         switch approvalKind {
-        case .literatureSearch:
+        case .literatureSearch, .webSearch:
             "我确认本次查询词可能包含研究思路或未发表信息，同意发送到图示外部服务；不会上传 PDF、项目文件或 API Key。"
         default:
             "我已核对完整命令/变更，确认执行这次覆盖、删除或代码运行；不可撤销操作已自行备份。"
@@ -1274,7 +1523,7 @@ struct CodexApprovalCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 7) {
-                Label(approvalTitle, systemImage: approvalKind == .literatureSearch ? "network" : "checkmark.shield.fill")
+                Label(titleOverride ?? approvalTitle, systemImage: approvalKind == .literatureSearch ? "network" : "checkmark.shield.fill")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(CodexTheme.orange)
                 Spacer()
@@ -1322,6 +1571,16 @@ struct CodexApprovalCard: View {
                     .padding(8)
                     .background(CodexTheme.pressedFill, in: RoundedRectangle(cornerRadius: 6))
                 }
+            } else if let reviewText = approval.reviewText, expanded {
+                ScrollView {
+                    Text(reviewText)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 210)
+                .padding(8)
+                .background(CodexTheme.pressedFill, in: RoundedRectangle(cornerRadius: 6))
             } else if expanded, let note = approval.note {
                 ScrollView {
                     Text(note.content)
@@ -1333,8 +1592,26 @@ struct CodexApprovalCard: View {
                 .padding(8)
                 .background(CodexTheme.pressedFill, in: RoundedRectangle(cornerRadius: 6))
             }
+            if canRemember {
+                HStack(spacing: 7) {
+                    Text("记住选择")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(CodexTheme.tertiary)
+                    Picker("记住选择", selection: $rememberScope) {
+                        Text("仅本次").tag(AgentApprovalRememberScope.once)
+                        Text("本任务").tag(AgentApprovalRememberScope.task)
+                            .disabled(taskGrantsPaused)
+                        Text("当前工作区").tag(AgentApprovalRememberScope.always)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 285)
+                    .labelsHidden()
+                    .disabled(isResolving)
+                    Spacer()
+                }
+            }
             HStack {
-                if approval.note != nil || approval.workspaceProposal != nil {
+                if approval.note != nil || approval.workspaceProposal != nil || approval.reviewText != nil {
                     Button(expanded ? "收起内容" : "审阅完整内容") { expanded.toggle() }
                         .buttonStyle(.plain)
                     .foregroundStyle(CodexTheme.accent)
@@ -1342,6 +1619,10 @@ struct CodexApprovalCard: View {
                         .disabled(isResolving)
                 }
                 Spacer()
+                if approval.reviewText != nil, let onCancelTurn {
+                    CodexButton(title: "取消本轮", compact: true, action: onCancelTurn)
+                        .disabled(isResolving)
+                }
                 if isResolving {
                     ProgressView().controlSize(.mini)
                     Text(resolvingDecision == true
@@ -1357,11 +1638,17 @@ struct CodexApprovalCard: View {
                     .disabled(isResolving)
                     .opacity(isResolving ? 0.45 : 1)
                 CodexButton(
-                    title: isResolving && resolvingDecision == true ? "处理中…" : approvedButtonTitle,
+                    title: isResolving && resolvingDecision == true ? "处理中…" : approveButtonTitleWithScope,
                     style: .primary,
                     compact: true
                 ) {
-                    respondWithDangerConfirmation?(true, dangerousConfirmed) ?? respond(true)
+                    if let respondWithRememberScope {
+                        respondWithRememberScope(true, dangerousConfirmed, canRemember ? rememberScope : .once)
+                    } else if let respondWithDangerConfirmation {
+                        respondWithDangerConfirmation(true, dangerousConfirmed)
+                    } else {
+                        respond(true)
+                    }
                 }
                     .disabled(isResolving || (approval.requiresDangerousConfirmation && !dangerousConfirmed))
                     .opacity(isResolving ? 0.55 : 1)

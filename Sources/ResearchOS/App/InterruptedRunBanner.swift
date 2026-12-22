@@ -23,6 +23,7 @@ struct InterruptedRunBanner: View {
             Button("重新执行", action: onRetry)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .accessibilityIdentifier("interrupted-run-retry")
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .semibold))
