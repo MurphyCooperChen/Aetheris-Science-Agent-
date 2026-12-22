@@ -73,6 +73,11 @@ final class ResourceManagementTests: XCTestCase {
         defer { remove(root) }
         let agent = AgentStore(storageDirectory: root)
         agent.syncCloudModels(CloudModelDescriptor.builtIn)
+        let mimoPro = try XCTUnwrap(agent.snapshot.profiles.first { $0.modelID == "mimo-v2.6-pro" })
+        XCTAssertEqual(mimoPro.displayName, "MiMo V2.6 Pro")
+        XCTAssertEqual(mimoPro.reasoningKind, .some(.none))
+        XCTAssertEqual(mimoPro.contextWindowTokens, 1_000_000)
+        XCTAssertFalse(mimoPro.supportsReasoning)
         let deepseek = try XCTUnwrap(agent.snapshot.profiles.first { $0.modelID == "deepseek-v4-pro" })
         XCTAssertEqual(deepseek.reasoningKind, .deepseek)
         XCTAssertEqual(deepseek.reasoningEffort, .high)
@@ -80,7 +85,7 @@ final class ResourceManagementTests: XCTestCase {
         agent.updateReasoningEffort(.max, for: deepseek)
 
         agent.syncCloudModels(CloudModelDescriptor.builtIn)
-        XCTAssertEqual(agent.snapshot.profiles.filter { $0.provider == .aetherisCloud }.count, 3)
+        XCTAssertEqual(agent.snapshot.profiles.filter { $0.provider == .aetherisCloud }.count, 4)
         let reloaded = AgentStore(storageDirectory: root)
         let updated = try XCTUnwrap(reloaded.selectedProfile)
         XCTAssertEqual(updated.id, deepseek.id)

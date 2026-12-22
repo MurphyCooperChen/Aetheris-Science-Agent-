@@ -100,6 +100,10 @@ extension CloudModelDescriptor {
             reasoning: .none, reasoningLevels: [], contextLabel: "快速研究与日常任务"
         ),
         CloudModelDescriptor(
+            id: "mimo-v2.6-pro", displayName: "MiMo V2.6 Pro", provider: "mimo",
+            reasoning: .none, reasoningLevels: [], contextLabel: "复杂推理、长程 Agent 与科研任务"
+        ),
+        CloudModelDescriptor(
             id: "deepseek-flash", displayName: "DeepSeek Flash", provider: "deepseek",
             reasoning: .deepseek, reasoningLevels: [.off, .high, .max], contextLabel: "快速响应，支持思考模式"
         ),
@@ -172,9 +176,15 @@ struct ModelProfile: Identifiable, Codable, Equatable {
     var contextWindowTokens: Int {
         if let descriptor = CloudModelDescriptor.builtIn.first(where: { $0.id == modelID }) {
             switch descriptor.id {
+            case "mimo-v2.6-pro", "mimo-v2.6-flash": return 1_000_000
             case "deepseek-v4-pro": return 128_000
             default: return 64_000
             }
+        }
+        // Direct MiMo uses the same public model IDs even when no cloud
+        // descriptor was synced.
+        if modelID == "mimo-v2.6-pro" || modelID == "mimo-v2.6-flash" {
+            return 1_000_000
         }
         return 64_000
     }

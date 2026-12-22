@@ -10,7 +10,7 @@
     "RELAY_MODE": "beta",
     "UPSTREAM_BASE_URL": "",
     "APP_ORIGIN": "null",
-    "ALLOWED_MODELS": "mimo-v2.6-flash,deepseek-flash,deepseek-v4-pro",
+    "ALLOWED_MODELS": "mimo-v2.6-flash,mimo-v2.6-pro,deepseek-flash,deepseek-v4-pro",
     "DEEPSEEK_BASE_URL": "https://api.deepseek.com/v1",
     "SIGNUP_CREDITS": 0,
     "CREDITS_PER_1K_TOKENS": 1,

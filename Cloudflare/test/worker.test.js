@@ -103,7 +103,7 @@ function makeEnv(overrides = {}) {
     UPSTREAM_API_KEY: UPSTREAM_KEY,
     DEEPSEEK_BASE_URL: "https://api.deepseek.com/v1",
     DEEPSEEK_API_KEY: "test-deepseek-key-not-a-real-secret",
-    ALLOWED_MODELS: "test-model,mimo-v2.6-flash,deepseek-flash,deepseek-v4-pro",
+    ALLOWED_MODELS: "test-model,mimo-v2.6-flash,mimo-v2.6-pro,deepseek-flash,deepseek-v4-pro",
     PBKDF2_ITERATIONS: "1000",
     AETHERIS_PASSWORD_PEPPER: "test-only-password-pepper-not-production",
     AETHERIS_FINGERPRINT_PEPPER: "test-only-fingerprint-pepper-not-production",
@@ -742,11 +742,43 @@ test("public model catalog exposes reasoning capabilities without secrets", asyn
   const result = await json(response);
   assert.equal(result.status, 200);
   assert.deepEqual(result.body.data.map((model) => model.id), [
-    "mimo-v2.6-flash", "deepseek-flash", "deepseek-v4-pro",
+    "mimo-v2.6-flash", "mimo-v2.6-pro", "deepseek-flash", "deepseek-v4-pro",
   ]);
+  const mimoPro = result.body.data.find((model) => model.id === "mimo-v2.6-pro");
+  assert.equal(mimoPro.display_name, "MiMo V2.6 Pro");
+  assert.deepEqual(mimoPro.reasoning_levels, []);
   const deepseek = result.body.data.find((model) => model.id === "deepseek-v4-pro");
   assert.deepEqual(deepseek.reasoning_levels, ["off", "high", "max"]);
   assert.equal(JSON.stringify(result.body).includes("test-deepseek-key"), false);
+});
+
+test("mimo pro is allowed and uses the shared upstream", async (t) => {
+  const env = makeEnv({ RELAY_MODE: "trial" });
+  let requestURL = "";
+  let forwarded = null;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requestURL = String(url);
+    forwarded = JSON.parse(init.body);
+    return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  });
+  const response = await call(env, "/v1/relay/chat/completions", {
+    method: "POST",
+    body: {
+      model: "mimo-v2.6-pro",
+      messages: [{ role: "user", content: "hello" }],
+      thinking: { type: "enabled" },
+      reasoning_effort: "high",
+    },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(requestURL, "https://upstream.invalid/v1/chat/completions");
+  assert.equal(forwarded.model, "mimo-v2.6-pro");
+  // Generic passthrough compatibility remains; the Swift client must not add
+  // DeepSeek-only effort controls for MiMo.
+  assert.equal(forwarded.reasoning_effort, "high");
 });
 
 test("deepseek relay selects its own upstream and preserves thinking settings", async (t) => {

@@ -62,10 +62,10 @@ enum ModelServicePreset: String, CaseIterable, Identifiable {
 
     var modelIDPlaceholder: String {
         switch self {
-        case .aetherisCloud: "mimo-v2.6-flash（由云端白名单控制）"
+        case .aetherisCloud: "mimo-v2.6-pro / mimo-v2.6-flash（由云端白名单控制）"
         case .volcengineArk: "填写模型 ID 或接入点 ID"
-        case .mimoOpenAI, .mimoAnthropic, .deepSeekOpenAI, .deepSeekAnthropic,
-             .qwenOpenAI, .qwenAnthropic:
+        case .mimoOpenAI, .mimoAnthropic: "mimo-v2.6-pro 或 mimo-v2.6-flash"
+        case .deepSeekOpenAI, .deepSeekAnthropic, .qwenOpenAI, .qwenAnthropic:
             "填写服务商控制台中的模型 ID"
         case .customOpenAI, .customAnthropic:
             "填写该服务支持的模型 ID"

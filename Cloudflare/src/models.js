@@ -13,6 +13,14 @@ export const MODEL_CATALOG = Object.freeze([
     contextLabel: "快速研究与日常任务",
   },
   {
+    id: "mimo-v2.6-pro",
+    displayName: "MiMo V2.6 Pro",
+    provider: "mimo",
+    reasoning: "none",
+    reasoningLevels: [],
+    contextLabel: "复杂推理、长程 Agent 与科研任务",
+  },
+  {
     id: "deepseek-flash",
     displayName: "DeepSeek Flash",
     provider: "deepseek",
